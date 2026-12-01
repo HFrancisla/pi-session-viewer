@@ -75,4 +75,4 @@ jobs:
           path: release
 
       - name: Publish
-        run: npm publish release/*.tgz --ignore-scripts
+        run: npm publish ./release/*.tgz --ignore-scripts
