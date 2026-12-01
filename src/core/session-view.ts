@@ -1,158 +1,133 @@
 import type {
   ContextProjection,
+  EffectivePromptSnapshot,
+  EffectiveToolSnapshot,
   ParsedEntry,
   ParsedSession,
-  PersistedSystemState,
   RawObject,
   SessionStats,
   SessionView,
   TimelineEvent,
   TimelineTurn,
 } from './types'
-import { truncate } from './format'
+import { messageContentText, truncate } from './format'
 import { extractSubagentReferences, normalizeSessionRelativePath, subagentReferencesAlias, workflowChildTranscriptPath } from './subagent-detector'
 import { getPath } from './session-parser'
-import { collectToolDefinitionSources, replayBranchState } from './native-state'
-import { getSystemMessageText } from '@earendil-works/pi-ai/utils/text'
+import { replayBranchState } from './native-state'
 import type { Usage } from '@earendil-works/pi-ai'
 import { isViewerRecord } from './observation'
 import { sanitizeToolForApi } from './tool-provenance'
+import { isObject, ownRecordValue, sameJson, stringValue } from './value'
 
-function isObject(value: unknown): value is RawObject {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
+function sameEffectivePrompt(left?: EffectivePromptSnapshot, right?: EffectivePromptSnapshot): boolean {
+  return Boolean(left && right && left.text === right.text && sameJson(left.instructions, right.instructions))
 }
 
-function stringValue(value: unknown): string | undefined {
-  return typeof value === 'string' ? value : undefined
-}
-
-function timestampValue(entry: ParsedEntry, message?: RawObject): string | undefined {
-  if (entry.timestamp) return entry.timestamp
-  const value = message?.timestamp
-  if (typeof value === 'number') return new Date(value).toISOString()
-  return stringValue(value)
-}
-
-function contentText(content: unknown): string {
-  if (typeof content === 'string') return content
-  if (!Array.isArray(content)) return ''
-
-  return content
-    .map((block) => {
-      if (!isObject(block)) return ''
-      if (block.type === 'text') return stringValue(block.text) ?? ''
-      if (block.type === 'thinking') return stringValue(block.thinking) ?? ''
-      if (block.type === 'image') return `[Image ${stringValue(block.mimeType) ?? 'unknown format'}]`
-      return ''
-    })
-    .filter(Boolean)
-    .join('\n\n')
+function sameEffectiveTools(left?: EffectiveToolSnapshot, right?: EffectiveToolSnapshot): boolean {
+  if (!left || !right) return false
+  return sameJson(left.tools.map(sanitizeToolForApi), right.tools.map(sanitizeToolForApi))
 }
 
 function durationValue(value: RawObject): number | undefined {
   return typeof value.durationMs === 'number' && Number.isFinite(value.durationMs) ? value.durationMs : undefined
 }
 
+function modelDetails(provider: string | undefined, id: string | undefined): TimelineEvent['model'] {
+  if (!provider && !id) return undefined
+  return {
+    ...(provider !== undefined ? { provider } : {}),
+    ...(id !== undefined ? { id } : {}),
+  }
+}
+
 function usageValue(value: unknown): Usage | undefined {
   if (!isObject(value)) return undefined
   const number = (candidate: unknown): number | undefined =>
-    typeof candidate === 'number' && Number.isFinite(candidate) ? candidate : undefined
+    typeof candidate === 'number' && Number.isFinite(candidate) && candidate >= 0 ? candidate : undefined
   const input = number(value.input)
   const output = number(value.output)
   const cacheRead = number(value.cacheRead)
   const cacheWrite = number(value.cacheWrite)
-  if (input === undefined || output === undefined || cacheRead === undefined || cacheWrite === undefined) return undefined
+  const totalTokens = number(value.totalTokens)
+  if (input === undefined || output === undefined || cacheRead === undefined
+    || cacheWrite === undefined || totalTokens === undefined) return undefined
   const cost = isObject(value.cost) ? value.cost : undefined
   if (!cost) return undefined
-  const costInput = number(cost.input) ?? 0
-  const costOutput = number(cost.output) ?? 0
-  const costCacheRead = number(cost.cacheRead) ?? 0
-  const costCacheWrite = number(cost.cacheWrite) ?? 0
-  const componentTokens = input + output + cacheRead + cacheWrite
-  const componentCost = costInput + costOutput + costCacheRead + costCacheWrite
+  const costInput = number(cost.input)
+  const costOutput = number(cost.output)
+  const costCacheRead = number(cost.cacheRead)
+  const costCacheWrite = number(cost.cacheWrite)
+  const costTotal = number(cost.total)
+  if (costInput === undefined || costOutput === undefined || costCacheRead === undefined
+    || costCacheWrite === undefined || costTotal === undefined) return undefined
+  const cacheWrite1h = number(value.cacheWrite1h)
+  const reasoning = number(value.reasoning)
+  const imageOutput = number(value.imageOutput)
+  if ((value.cacheWrite1h !== undefined && cacheWrite1h === undefined)
+    || (value.reasoning !== undefined && reasoning === undefined)
+    || (value.imageOutput !== undefined && imageOutput === undefined)
+    || (cost.totalFromProvider !== undefined && typeof cost.totalFromProvider !== 'boolean')) return undefined
   return {
     input, output, cacheRead, cacheWrite,
-    ...(number(value.cacheWrite1h) !== undefined ? { cacheWrite1h: number(value.cacheWrite1h) } : {}),
-    ...(number(value.reasoning) !== undefined ? { reasoning: number(value.reasoning) } : {}),
-    totalTokens: number(value.totalTokens) ?? componentTokens,
+    ...(cacheWrite1h !== undefined ? { cacheWrite1h } : {}),
+    ...(reasoning !== undefined ? { reasoning } : {}),
+    ...(imageOutput !== undefined ? { imageOutput } : {}),
+    totalTokens,
     cost: {
       input: costInput,
       output: costOutput,
       cacheRead: costCacheRead,
       cacheWrite: costCacheWrite,
-      total: number(cost.total) ?? componentCost,
-      ...(cost.totalFromProvider === true ? { totalFromProvider: true } : {}),
+      total: costTotal,
+      ...(typeof cost.totalFromProvider === 'boolean' ? { totalFromProvider: cost.totalFromProvider } : {}),
     },
   }
 }
 
-function piSystemContextEvent(
-  entry: ParsedEntry,
-  message: RawObject,
-  timestamp: string | undefined,
-  isInitialSystemMessage: boolean,
-  state?: PersistedSystemState,
-): TimelineEvent {
-  const sections = isObject(message.sections) ? Object.entries(message.sections) : []
-  const toolsAdded = Array.isArray(message.toolsAdded) ? message.toolsAdded.filter(isObject) : []
-  const toolsRemoved = Array.isArray(message.toolsRemoved) ? message.toolsRemoved : []
-  const hasFullSnapshot = isInitialSystemMessage
-    && (typeof message.content === 'string' && message.content.length > 0
-      || sections.some(([name, value]) => name === 'preamble' && typeof value === 'string'))
-  const summaryParts: string[] = []
-  if (sections.length > 0) {
-    const removedSections = sections.filter(([, value]) => value === null).length
-    summaryParts.push(hasFullSnapshot
-      ? `${sections.length} prompt sections`
-      : `${sections.length} prompt section changes (${removedSections} removed)`)
-  }
-  if (toolsAdded.length > 0 || toolsRemoved.length > 0) {
-    summaryParts.push(`Tools: +${toolsAdded.length} / -${toolsRemoved.length}`)
-  }
-  // 正文使用 Pi 原生提示词渲染；分区名及工具声明不属于提示词正文。
-  const content = state ? getSystemMessageText(state.message) : ''
-
-  return {
-    id: `${entry.id}:system-context`, entryId: entry.id, kind: 'system-prompt',
-    title: hasFullSnapshot ? 'Pi system context snapshot' : 'Pi system context update',
-    summary: summaryParts.join(' · ') || truncate(content),
-    content, timestamp, raw: entry.raw,
-  }
-}
-
-function messageEvents(entry: ParsedEntry, sourceName?: string, isInitialSystemMessage = false, state?: PersistedSystemState): TimelineEvent[] {
+function messageEvents(entry: ParsedEntry, sourceName?: string): TimelineEvent[] {
   const message = isObject(entry.raw.message) ? entry.raw.message : {}
   const role = stringValue(message.role) ?? 'unknown'
-  const timestamp = timestampValue(entry, message)
+  const timestamp = entry.timestamp
 
   if (role === 'user') {
-    const content = contentText(message.content)
+    const content = messageContentText(message.content)
+    const durationMs = durationValue(message)
     return [{
       id: `${entry.id}:user`, entryId: entry.id, kind: 'user', title: 'User', summary: truncate(content),
-      content, timestamp, durationMs: durationValue(message), raw: entry.raw,
+      content, timestamp,
+      ...(durationMs !== undefined ? { durationMs } : {}),
+      raw: entry.raw,
     }]
   }
 
   if (role === 'toolResult') {
-    const content = contentText(message.content)
+    const content = messageContentText(message.content)
     const toolName = stringValue(message.toolName) ?? 'Unknown tool'
     const isError = message.isError === true
     const subagents = extractSubagentReferences(toolName, undefined, content, message.details, sourceName)
     const subagent = subagents[0]
+    const durationMs = durationValue(message)
+    const usage = usageValue(message.usage)
+    const toolCallId = stringValue(message.toolCallId)
     return [{
       id: `${entry.id}:result`, entryId: entry.id, kind: 'tool-result',
       title: `${toolName} ${isError ? 'failed' : 'result'}`, summary: truncate(content), content,
-      timestamp, durationMs: durationValue(message), usage: usageValue(message.usage), toolCallId: stringValue(message.toolCallId), toolName,
-      isError, subagent, subagents: subagents.length > 1 ? subagents : undefined, raw: entry.raw,
+      timestamp,
+      ...(durationMs !== undefined ? { durationMs } : {}),
+      ...(usage ? { usage } : {}),
+      ...(toolCallId !== undefined ? { toolCallId } : {}),
+      toolName,
+      isError,
+      ...(subagent ? { subagent } : {}),
+      ...(subagents.length > 1 ? { subagents } : {}),
+      raw: entry.raw,
     }]
   }
 
-  if (role === 'system') {
-    return [piSystemContextEvent(entry, message, timestamp, isInitialSystemMessage, state)]
-  }
+  if (role === 'system') return []
 
   if (role !== 'assistant') {
-    const content = contentText(message.content)
+    const content = messageContentText(message.content)
     return [{
       id: `${entry.id}:message`, entryId: entry.id, kind: 'system', title: `Message: ${role}`,
       summary: truncate(content), content, timestamp, raw: entry.raw,
@@ -162,7 +137,7 @@ function messageEvents(entry: ParsedEntry, sourceName?: string, isInitialSystemM
   const modelValue = isObject(message.model) ? message.model : undefined
   const provider = stringValue(message.provider) ?? stringValue(modelValue?.provider)
   const modelId = stringValue(message.model) ?? stringValue(message.modelId) ?? stringValue(modelValue?.id)
-  const model = provider || modelId ? { provider, id: modelId } : undefined
+  const model = modelDetails(provider, modelId)
 
   const blocks = Array.isArray(message.content) ? message.content : []
   const events: TimelineEvent[] = []
@@ -172,9 +147,12 @@ function messageEvents(entry: ParsedEntry, sourceName?: string, isInitialSystemM
   const flushText = () => {
     if (!textBuffer.length) return
     const content = textBuffer.join('\n\n')
+    const durationMs = durationValue(message)
     events.push({
       id: `${entry.id}:assistant:${textStartIndex}`, entryId: entry.id, kind: 'assistant', title: 'Pi Response',
-      summary: truncate(content), content, timestamp, durationMs: durationValue(message), model, raw: entry.raw,
+      summary: truncate(content), content, timestamp,
+      ...(durationMs !== undefined ? { durationMs } : {}),
+      ...(model ? { model } : {}), raw: entry.raw,
     })
     textBuffer = []
   }
@@ -191,31 +169,42 @@ function messageEvents(entry: ParsedEntry, sourceName?: string, isInitialSystemM
       const content = stringValue(block.thinking) ?? ''
       events.push({
         id: `${entry.id}:thinking:${index}`, entryId: entry.id, kind: 'thinking', title: 'Thinking',
-        summary: truncate(content), content, timestamp, model, raw: entry.raw,
+        summary: truncate(content), content, timestamp, ...(model ? { model } : {}), raw: entry.raw,
       })
     } else if (block.type === 'toolCall') {
       const toolName = stringValue(block.name) ?? 'Unknown tool'
       const toolCallId = stringValue(block.id)
-      const content = JSON.stringify(block.arguments ?? {}, null, 2)
+      const durationMs = durationValue(block)
+      const argumentsJson = JSON.stringify(block.arguments ?? {}, null, 2)
+      const argumentsError = stringValue(block.argumentsError)
+      const content = argumentsError
+        ? `${argumentsJson}\n\nArguments error:\n${argumentsError}`
+        : argumentsJson
       events.push({
         id: `${entry.id}:tool:${index}`, entryId: entry.id, kind: 'tool-call', title: `Call ${toolName}`,
-        summary: truncate(content), content, timestamp, durationMs: durationValue(block), toolCallId, toolName,
-        model, raw: entry.raw,
+        summary: truncate(content), content, timestamp,
+        ...(durationMs !== undefined ? { durationMs } : {}),
+        ...(toolCallId !== undefined ? { toolCallId } : {}),
+        toolName,
+        ...(model ? { model } : {}), raw: entry.raw,
       })
     } else if (block.type === 'image') {
       events.push({
         id: `${entry.id}:image:${index}`, entryId: entry.id, kind: 'assistant', title: 'Pi Response',
         summary: `[Image ${stringValue(block.mimeType) ?? 'unknown format'}]`, content: '[Image rendering omitted]',
-        timestamp, model, raw: entry.raw,
+        timestamp, ...(model ? { model } : {}), raw: entry.raw,
       })
     }
   })
   flushText()
 
   if (!events.length) {
+    const durationMs = durationValue(message)
     events.push({
       id: `${entry.id}:assistant`, entryId: entry.id, kind: 'assistant', title: 'Pi Response', summary: 'No text content',
-      content: '', timestamp, durationMs: durationValue(message), model, raw: entry.raw,
+      content: '', timestamp,
+      ...(durationMs !== undefined ? { durationMs } : {}),
+      ...(model ? { model } : {}), raw: entry.raw,
     })
   }
   const usage = usageValue(message.usage)
@@ -228,15 +217,20 @@ function messageEvents(entry: ParsedEntry, sourceName?: string, isInitialSystemM
  * contribution to model context: `replacement: null` drops the target from the
  * context, a non-null replacement replaces its content.
  */
+function contextEditReplacementText(raw: RawObject): string | undefined {
+  if (raw.replacement === null) return
+  const content = isObject(raw.replacement) ? raw.replacement.content : undefined
+  if (typeof content === 'string') return content
+  return messageContentText(content) || JSON.stringify(content, null, 2)
+}
+
 function contextEditContent(raw: RawObject): string {
   const targetId = stringValue(raw.targetId) ?? 'unknown target'
-  if (raw.replacement === null || raw.replacement === undefined) {
+  if (raw.replacement === null) {
     return `Target: ${targetId}\nEffect: omitted from model context`
   }
-  const replacement = typeof raw.replacement === 'string'
-    ? raw.replacement
-    : contentText(raw.replacement) || JSON.stringify(raw.replacement, null, 2)
-  return `Target: ${targetId}\nEffect: model context replaced with:\n\n${replacement}`
+  const replacementText = contextEditReplacementText(raw) ?? ''
+  return `Target: ${targetId}\nEffect: model context replaced with:\n\n${replacementText}`
 }
 
 /** Pi's `usage` entry records usage that is not attached to an assistant message. */
@@ -247,7 +241,7 @@ function usageContent(raw: RawObject): string {
 
   const usage = isObject(raw.usage) ? raw.usage : undefined
   if (usage) {
-    const tokens = ['input', 'output', 'cacheRead', 'cacheWrite', 'totalTokens']
+    const tokens = ['input', 'output', 'reasoning', 'imageOutput', 'cacheRead', 'cacheWrite', 'cacheWrite1h', 'totalTokens']
       .map((key) => (typeof usage[key] === 'number' ? `${key}=${usage[key]}` : undefined))
       .filter((value): value is string => Boolean(value))
     if (tokens.length > 0) lines.push(`Tokens: ${tokens.join(', ')}`)
@@ -262,39 +256,44 @@ function systemEvents(entry: ParsedEntry): TimelineEvent[] {
 
   const raw = entry.raw
   const usageKind = entry.type === 'usage' ? stringValue(raw.kind) : undefined
-  const labels: Record<string, string> = {
-    model_change: 'Model Switch',
-    thinking_level_change: 'Thinking Level Switch',
-    compaction: 'Context Compaction',
-    branch_summary: 'Branch Summary',
-    context_edit: 'Context Edit',
-    usage: usageKind ? `Usage: ${usageKind}` : 'Usage',
-    custom: `Custom event: ${stringValue(raw.customType) ?? 'unnamed'}`,
-    custom_message: `Custom message: ${stringValue(raw.customType) ?? 'unnamed'}`,
-    label: 'Branch label',
-    session_info: 'Session info',
-  }
+  const labels = new Map<string, string>([
+    ['model_change', 'Model Switch'],
+    ['thinking_level_change', 'Thinking Level Switch'],
+    ['compaction', 'Context Compaction'],
+    ['branch_summary', 'Branch Summary'],
+    ['context_edit', 'Context Edit'],
+    ['usage', usageKind ? `Usage: ${usageKind}` : 'Usage'],
+    ['custom', `Custom event: ${stringValue(raw.customType) ?? 'unnamed'}`],
+    ['custom_message', `Custom message: ${stringValue(raw.customType) ?? 'unnamed'}`],
+    ['label', 'Branch label'],
+    ['session_info', 'Session info'],
+  ])
   let content = ''
   let model: { provider?: string; id?: string } | undefined
   if (entry.type === 'model_change') {
     content = `${stringValue(raw.provider) ?? 'Unknown provider'} / ${stringValue(raw.modelId) ?? 'Unknown model'}`
-    model = { provider: stringValue(raw.provider), id: stringValue(raw.modelId) }
+    model = modelDetails(stringValue(raw.provider), stringValue(raw.modelId))
   }
   else if (entry.type === 'thinking_level_change') content = stringValue(raw.thinkingLevel) ?? ''
   else if (entry.type === 'compaction' || entry.type === 'branch_summary') content = stringValue(raw.summary) ?? ''
-  else if (entry.type === 'custom_message') content = contentText(raw.content)
+  else if (entry.type === 'custom_message') content = messageContentText(raw.content)
   else if (entry.type === 'session_info') content = stringValue(raw.name) ?? ''
   else if (entry.type === 'label') content = stringValue(raw.label) ?? ''
   else if (entry.type === 'context_edit') content = contextEditContent(raw)
   else if (entry.type === 'usage') {
     content = usageContent(raw)
-    model = { provider: stringValue(raw.provider), id: stringValue(raw.model) }
+    model = modelDetails(stringValue(raw.provider), stringValue(raw.model))
   }
   else content = JSON.stringify(raw.data ?? raw, null, 2)
 
+  const durationMs = durationValue(raw)
+  const usage = usageValue(raw.usage)
   return [{
-    id: `${entry.id}:system`, entryId: entry.id, kind: entry.type === 'compaction' ? 'system-prompt' : 'system', title: labels[entry.type] ?? `Unknown event: ${entry.type}`,
-    summary: truncate(content), content, timestamp: entry.timestamp, durationMs: durationValue(raw), usage: usageValue(raw.usage), model, raw,
+    id: `${entry.id}:system`, entryId: entry.id, kind: 'system', title: labels.get(entry.type) ?? `Unknown event: ${entry.type}`,
+    summary: truncate(content), content, timestamp: entry.timestamp,
+    ...(durationMs !== undefined ? { durationMs } : {}),
+    ...(usage ? { usage } : {}),
+    ...(model ? { model } : {}), raw,
   }]
 }
 
@@ -335,8 +334,11 @@ function pairTools(events: TimelineEvent[], sourceName?: string): void {
           ? subagents
           : (event.subagents ?? (event.subagent ? [event.subagent] : undefined) ?? call.subagents ?? (call.subagent ? [call.subagent] : undefined))
         if (effectiveSubagents?.length) {
-          call.subagent = effectiveSubagents[0]
-          call.subagents = effectiveSubagents.length > 1 ? effectiveSubagents : undefined
+          const primary = effectiveSubagents[0]
+          if (!primary) throw new Error('Expected a primary subagent reference.')
+          call.subagent = primary
+          if (effectiveSubagents.length > 1) call.subagents = effectiveSubagents
+          else delete call.subagents
           delete event.subagent
           delete event.subagents
         }
@@ -355,8 +357,9 @@ function attachSubagentReference(
   if (alreadyLinked) return
 
   const combined = [...references, reference]
-  event.subagent = combined[0]
-  event.subagents = combined.length > 1 ? combined : undefined
+  event.subagent = references[0] ?? reference
+  if (combined.length > 1) event.subagents = combined
+  else delete event.subagents
 }
 
 /**
@@ -396,6 +399,7 @@ function linkAsyncSubagentNotifications(events: TimelineEvent[], sourceName?: st
       const matches = resultsByRunId.get(runId)
       if (matches?.length !== 1) continue
       const result = matches[0]
+      if (!result) throw new Error(`Expected one subagent result for run ${runId}.`)
       const invocation = result.pairedEventId ? callsById.get(result.pairedEventId) : undefined
       if (!invocation) continue
       const resultMessage = isObject(result.raw) && isObject(result.raw.message) ? result.raw.message : undefined
@@ -461,17 +465,46 @@ function groupTurns(events: TimelineEvent[]): TimelineTurn[] {
       current = {
         id: `turn-${turnIndex}`,
         index: groupIndex, label: `Turn ${turnIndex}`,
-        events: [], startedAt: event.timestamp,
+        events: [], ...(event.timestamp !== undefined ? { startedAt: event.timestamp } : {}),
       }
       turns.push(current)
     } else if (!current) {
       current = { id: 'turn-setup', index: 0, label: 'Session setup', events: [] }
       turns.push(current)
     }
+    if (!current) throw new Error('Timeline event was not assigned to a turn.')
     current.events.push(event)
-    current.endedAt = event.timestamp ?? current.endedAt
+    if (event.timestamp !== undefined) current.endedAt = event.timestamp
   }
   return turns
+}
+
+function promoteInitialRequestState(events: TimelineEvent[]): TimelineEvent[] {
+  const firstRequestStateIndex = events.findIndex((event) =>
+    event.observation && (event.kind === 'system-prompt' || event.kind === 'tool-definitions'))
+  if (firstRequestStateIndex < 0) return events
+
+  const hasEarlierModelOutput = events.slice(0, firstRequestStateIndex).some((event) =>
+    event.kind === 'assistant' || event.kind === 'tool-call' || event.kind === 'tool-result')
+  if (hasEarlierModelOutput) return events
+
+  const firstRequestState = events[firstRequestStateIndex]
+  if (!firstRequestState) throw new Error('Expected a request-state event at its discovered index.')
+  const requestEntryId = firstRequestState.entryId
+  const promoted = events.filter((event) => event.entryId === requestEntryId
+    && event.observation && (event.kind === 'system-prompt' || event.kind === 'tool-definitions'))
+    .sort((left, right) => left.kind === right.kind ? 0 : left.kind === 'system-prompt' ? -1 : 1)
+  if (promoted.length === 0) return events
+
+  const promotedIds = new Set(promoted.map((event) => event.id))
+  const remaining = events.filter((event) => !promotedIds.has(event.id))
+  const firstUserIndex = remaining.findIndex((event) => event.kind === 'user')
+  if (firstUserIndex < 0) return events
+  return [
+    ...remaining.slice(0, firstUserIndex),
+    ...promoted,
+    ...remaining.slice(firstUserIndex),
+  ]
 }
 
 /** The entry a `context_edit` points at, read from the raw record. */
@@ -509,12 +542,11 @@ export function primaryEventForEntry(events: TimelineEvent[]): TimelineEvent | u
 /**
  * Applies the model-context projection to the timeline.
  *
- * The projection is computed by Pi itself (see `server/context-projection.ts`);
+ * The projection is computed by Pi itself (see `src/server/context-projection.ts`);
  * without it nothing is marked, because "this message was not in the context" is
  * not something the raw transcript can tell on its own. Besides marking the
- * excluded rows, this connects the two ends of the story: each `context_edit`
- * event learns which entry it affects and what else it removed, so the UI can
- * offer a jump in both directions.
+ * excluded rows, this connects the two ends of the story so the UI can jump in
+ * both directions between each `context_edit` and its single target.
  */
 function applyContextProjection(events: TimelineEvent[], projection?: ContextProjection): void {
   if (!projection) return
@@ -527,18 +559,12 @@ function applyContextProjection(events: TimelineEvent[], projection?: ContextPro
   }
 
   for (const event of events) {
-    const exclusion = projection.excluded[event.entryId]
+    // Request-state rows describe the Provider payload observed for an Assistant
+    // request. They are not transcript entries consumed by Pi's context projection,
+    // even though they share the Assistant entry id for anchoring.
+    if (event.kind === 'system-prompt' || event.kind === 'tool-definitions') continue
+    const exclusion = ownRecordValue(projection.excluded, event.entryId)
     if (exclusion) event.contextExclusion = exclusion
-  }
-
-  // Which entries each edit keeps out of context (an edit can affect more than its
-  // target: Pi omits the tool results of a discarded attempt too).
-  const affectedByEdit = new Map<string, string[]>()
-  for (const [entryId, exclusion] of Object.entries(projection.excluded)) {
-    if (!exclusion.editId) continue
-    const list = affectedByEdit.get(exclusion.editId)
-    if (list) list.push(entryId)
-    else affectedByEdit.set(exclusion.editId, [entryId])
   }
 
   for (const event of events) {
@@ -546,12 +572,9 @@ function applyContextProjection(events: TimelineEvent[], projection?: ContextPro
     if (!targetEntryId) continue
     const targetEvents = eventsByEntry.get(targetEntryId)
     const target = targetEvents ? primaryEventForEntry(targetEvents) : undefined
-    const affectedEntryIds = (affectedByEdit.get(event.entryId) ?? []).sort()
-
     event.contextEdit = {
       targetEntryId,
       targetOnBranch: Boolean(targetEvents),
-      affectedEntryIds,
     }
 
     // The raw content stays factual; the preview makes the target identifiable
@@ -565,19 +588,13 @@ function applyContextProjection(events: TimelineEvent[], projection?: ContextPro
     }
     const replacement = isObject(event.raw) ? event.raw.replacement : undefined
     lines.push(
-      replacement === null || replacement === undefined
+      replacement === null
         ? 'Effect: omitted from model context'
         : 'Effect: model context replaced with:'
     )
-    if (replacement !== null && replacement !== undefined) {
-      lines.push('', typeof replacement === 'string' ? replacement : JSON.stringify(replacement, null, 2))
+    if (replacement !== null) {
+      lines.push('', isObject(event.raw) ? contextEditReplacementText(event.raw) ?? '' : '')
     }
-    lines.push(
-      affectedEntryIds.length > 0
-        ? `Also removed from model context: ${affectedEntryIds.join(', ')}`
-        : 'Also removed from model context: none'
-    )
-
     event.content = lines.join('\n')
     event.summary = truncate(`Target: ${target ? target.summary : targetEntryId}`)
   }
@@ -592,58 +609,75 @@ export function buildSessionView(
     ? requestedLeafId
     : session.currentLeafId
   const branchEntries = leafId ? getPath(session.entries, leafId) : []
-  const firstSystemMessageId = branchEntries.find((entry) => (
-    entry.type === 'message' && isObject(entry.raw.message) && entry.raw.message.role === 'system'
-  ))?.id
+  const rawByEntryId = new Map(branchEntries.map((entry) => [entry.id, entry.raw]))
   const history = replayBranchState(branchEntries)
-  const definitionSources = collectToolDefinitionSources(branchEntries, history)
-  let toolDefinitionsEntryId: string | undefined
-  const events = branchEntries.flatMap((entry) => {
+  const timelineEvents = branchEntries.flatMap((entry) => {
     const position = history.get(entry.id)
     const state = position?.state
     const rows = entry.type === 'message'
-      ? messageEvents(entry, session.sourceName, entry.id === firstSystemMessageId, state)
+      ? messageEvents(entry, session.sourceName)
       : systemEvents(entry)
-    const native = entry.type === 'compaction' ? entry.raw.systemMessage : entry.raw.message
-    if (!state) toolDefinitionsEntryId = undefined
-    // 工具定义行与原生声明/压缩检查点使用同一条 JSONL 原始记录。
-    // 普通消息、补充来源记录及无工具变化的提示词更新不生成额外事件。
-    if (state && state.entryId === entry.id && isObject(native)) {
-      const declared = Array.isArray(native.toolsAdded) && native.toolsAdded.length > 0
-        || Array.isArray(native.toolsRemoved) && native.toolsRemoved.length > 0
-      const checkpoint = entry.type === 'compaction'
-      if (declared || checkpoint && (state.message.toolsAdded?.length || toolDefinitionsEntryId)) {
-        const sources = definitionSources.get(entry.id) ?? position?.sources
-        const tools = (state.message.toolsAdded ?? []).map(tool => ({
-          ...tool, sourceInfo: sources?.get(tool.name),
-        }))
-        toolDefinitionsEntryId = entry.id
-        rows.push({
-          id: `${entry.id}:tool-definitions`, entryId: entry.id, kind: 'tool-definitions',
-          title: 'Tool Definitions', summary: tools.length > 0 ? `Mounted ${tools.length} API tools` : 'No active API tools',
-          content: JSON.stringify(tools.map(sanitizeToolForApi), null, 2),
-          timestamp: rows[0]?.timestamp ?? entry.timestamp, raw: entry.raw, toolDefinitions: tools,
+    const effective = position?.effectiveState
+    const requestStateRows: TimelineEvent[] = []
+    const requestTimestamp = rows[0]?.timestamp ?? entry.timestamp
+    if (effective?.prompt) {
+      const changed = !effective.previousPrompt
+        || !sameEffectivePrompt(effective.prompt, effective.previousPrompt)
+      if (changed) {
+        const isNativeFallback = effective.prompt.source === 'native-fallback'
+        requestStateRows.push({
+          id: `${entry.id}:${isNativeFallback ? 'native-system-prompt' : 'observed-system-prompt'}`,
+          entryId: entry.id,
+          kind: 'system-prompt',
+          title: isNativeFallback ? 'Pi Native Prompt' : 'System Prompt',
+          summary: effective.prompt.text === '' ? 'Empty system prompt' : truncate(effective.prompt.text),
+          content: effective.prompt.text,
+          timestamp: requestTimestamp,
+          raw: effective.prompt.evidenceEntryId
+            ? rawByEntryId.get(effective.prompt.evidenceEntryId) ?? entry.raw
+            : entry.raw,
+          effectiveState: effective,
         })
-      } else if (checkpoint) {
-        toolDefinitionsEntryId = undefined
       }
     }
+    if (effective?.tools) {
+      const changed = !effective.previousTools
+        || !sameEffectiveTools(effective.tools, effective.previousTools)
+      if (changed) {
+        const tools = effective.tools.tools
+        const isNativeFallback = effective.tools.source === 'native-fallback'
+        requestStateRows.push({
+          id: `${entry.id}:${isNativeFallback ? 'native-tool-definitions' : 'observed-tool-definitions'}`,
+          entryId: entry.id,
+          kind: 'tool-definitions',
+          title: isNativeFallback ? 'Pi Native Tool Definitions' : 'Tool Definitions',
+          summary: tools.length > 0 ? `Mounted ${tools.length} API tools` : 'No active API tools',
+          content: JSON.stringify(tools.map(sanitizeToolForApi), null, 2),
+          timestamp: requestTimestamp,
+          raw: effective.tools.evidenceEntryId
+            ? rawByEntryId.get(effective.tools.evidenceEntryId) ?? entry.raw
+            : entry.raw,
+          toolDefinitions: tools,
+          effectiveState: effective,
+        })
+      }
+    }
+    rows.unshift(...requestStateRows)
     for (const row of rows) {
-      row.persistedState = state
-      row.observation = position?.observation
-      // Provenance on a concrete request is only shown when this Assistant has
-      // a Viewer coverage observation. The source map may contain an older
-      // last-known value across periods where the extension was not running.
-      row.toolSources = position?.observation ? position.sources : undefined
-      row.toolDefinitionsEntryId = toolDefinitionsEntryId
+      if (state) row.persistedState = state
+      if (position?.observation) row.observation = position.observation
+      if (effective && !row.effectiveState) row.effectiveState = effective
+      if (position?.sources) row.toolSources = position.sources
       if (row.kind === 'tool-call' && row.toolName) {
-        const tool = state?.message.toolsAdded?.find(tool => tool.name === row.toolName)
-        const sourceInfo = position?.observation ? position.sources?.get(row.toolName) : undefined
-        if (tool) row.toolDefinition = { ...tool, ...(sourceInfo ? { sourceInfo } : {}) }
+        const tool = effective?.tools?.source === 'native-fallback'
+          ? undefined
+          : effective?.tools?.tools.find(tool => tool.name === row.toolName)
+        if (tool) row.toolDefinition = { ...tool }
       }
     }
     return rows
   })
+  const events = promoteInitialRequestState(timelineEvents)
   pairTools(events, session.sourceName)
   linkAsyncSubagentNotifications(events, session.sourceName)
   applyContextProjection(events, contextProjection)
@@ -662,8 +696,8 @@ export function buildSessionView(
     .filter(Number.isFinite)
   const startedAt = session.header?.timestamp ?? events.find((event) => event.timestamp)?.timestamp
   let endedAt: string | undefined
-  for (let index = events.length - 1; index >= 0 && !endedAt; index -= 1) {
-    endedAt = events[index].timestamp
+  for (const event of events.toReversed()) {
+    if (!endedAt && event.timestamp) endedAt = event.timestamp
   }
   const startMs = startedAt ? new Date(startedAt).getTime() : timestamps[0]
   const endMs = endedAt ? new Date(endedAt).getTime() : timestamps.at(-1)
@@ -678,9 +712,9 @@ export function buildSessionView(
     // counted as user-visible Pi session entries.
     entryCount: branchEntries.filter((entry) => !isViewerRecord(entry.raw)).length,
     turnCount: turns.filter((turn) => turn.index > 0).length,
-    startedAt,
-    endedAt,
-    elapsedMs,
+    ...(startedAt !== undefined ? { startedAt } : {}),
+    ...(endedAt !== undefined ? { endedAt } : {}),
+    ...(elapsedMs !== undefined ? { elapsedMs } : {}),
   }
 
   return { branchEntries, events, turns, stats }

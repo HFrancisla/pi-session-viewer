@@ -1,68 +1,52 @@
-# Pi Session Viewer (Pi 会话分析)
+# Pi Session Viewer（Pi 会话分析）
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-为 [Pi](https://github.com/earendil-works/pi) 编程助手量身打造的本地只读会话可视化与系统提示词（System Prompt）分析面板。直观呈现多轮时间轴、工具调用因果链以及原生持久化系统状态。
+面向 [Pi](https://github.com/earendil-works/pi) 会话的本地只读桌面分析面板。用于查看多轮时间轴、工具调用因果关系，以及 Viewer 在 `before_provider_request` 位置观测到的 System/Developer 指令和 Provider 工具声明。
 
 ![Pi Session Viewer 预览图](https://raw.githubusercontent.com/hfrancisla/pi-session-viewer/main/assets/gallery-preview.webp)
 
 ## 安装
 
+需要 Node.js 26 或更高版本，以及 Pi 1.7.0。由于 Vanilla Prompt 基线依赖 Pi 当前的内部 Prompt Builder 布局，因此 Pi peer 有意固定到该版本。
+
 ```bash
 pi install npm:@hfrancisla/pi-session-viewer
 ```
 
-重启 Pi 或执行 `/reload`。扩展将自动加载，并在下一轮对话起开始记录必要的补充观测。
+重启 Pi 或执行 `/reload`。之后扩展会在后续请求中记录 Viewer 所需的请求观测。
 
 ## 使用方法
 
 ```text
 /session-viewer       # 启动面板（等同于 on）
-/session-viewer on    # 启动面板，并在编辑器上方固定显示访问地址
+/session-viewer on    # 启动面板，并在编辑器上方显示访问地址
 /session-viewer hide  # 仅隐藏地址，不停止面板
 /session-viewer show  # 重新显示地址
-/session-viewer off   # 关闭面板并移除地址（补充观测仍继续工作）
+/session-viewer off   # 关闭面板；请求观测仍继续
 ```
 
-- 启动面板后会尝试用默认浏览器打开本地面板，并始终在 Pi 编辑器上方固定显示带独立访问令牌的地址作为可靠兜底。
-- 切换会话时（`/new`、`/resume`、`/fork`），需重新执行 `/session-viewer on`。
-- 直接从 Pi 本地存储发现会话，或通过浏览器导入任意 `.jsonl` 会话文件。
+启动后会尝试用默认浏览器打开本地面板，并在 Pi 编辑器上方保留带访问令牌的地址作为兜底。执行 `/new`、`/resume` 或 `/fork` 后，需要重新运行 `/session-viewer on`。
 
-三栏工作区面向宽度不小于 1024px 的桌面浏览器，复制操作使用本地来源的浏览器 Clipboard API。
+Viewer 直接读取 Pi 本地当前格式的会话，也支持在浏览器中导入当前格式的 `.jsonl` 文件；不迁移历史会话格式。界面仅面向宽度不小于 1024px 的桌面浏览器。
 
 ## 核心特性
 
-- **时间轴与调用因果链**：清晰呈现用户轮次、Thinking 推理块及配对工具调用，并带有调用时序因果导轨。
-- **原生系统状态**：按分支历史位置重放提示词分区与工具声明，区分未知和明确空状态。
-- **历史差异**：比较同分支相邻已知状态，包含工具新增、替换、删除；也可与带 Pi 版本标识的 Vanilla 内置默认提示词比较。
-- **多项目会话目录**：按工作目录归类会话，并对重名目录进行自动路径消歧。
-- **离线 JSONL 导入**：支持直接选取本地会话文件进行离线分析。
+- **时间轴与调用因果链**：展示用户轮次、Thinking、工具调用/结果及可视化因果导轨。
+- **请求状态与 Native fallback**：优先展示请求时真实观测到的 System Prompt 与 Tool Definitions；某个字段缺少可靠请求证据时，可改为显示明确标识的 Pi Native fallback。
+- **历史差异**：只比较连续状态，不跨 Request Observation / Native Fallback 证据边界；Prompt 还可与 Pi 生成的 Vanilla 参考比较。
+- **多项目会话目录**：按项目工作目录归类，并自动处理路径重名。
+- **本地 JSONL 导入**：直接在浏览器中打开当前格式的 Pi 会话文件。
 
-## 安全与隐私
+## 安全与数据边界
 
-- **仅限本地访问**：严格监听 `127.0.0.1`，并为每次启动生成独立的 Bearer Token。无云端同步、无遥测上报、无远程访问。
-- **只读设计**：Web 界面无法修改会话或执行任何终端命令。
-- **补充观测**：为可确认关联的已完成 Assistant 请求写入轻量覆盖记录，并仅附带明确的 Harness 强制提示词及发生变化的工具注册来源。不读取请求标头、凭证或完整 Provider payload；失败/中止请求不会被当成已完成事实。
-- **分析边界**：原生持久化状态和中间观测均不代表最终 Provider 请求；未知历史保持未知。离线不上传文件，完整上下文投影仅在服务端可用。
+- **仅本地、只读**：只监听 `127.0.0.1`，每次启动使用独立 Bearer Token。Web UI 不能修改会话或执行命令；无云同步、无遥测、无远程访问。
+- **最小补充数据**：对可可靠关联的已完成 Assistant 请求，只保存 Viewer 分析所需的 System/Developer 指令片段、工具声明和工具注册来源；失败或中止请求不会作为已完成观测落盘。
+- **证据边界**：请求观测只代表 Viewer 在自身 `before_provider_request` Hook 位置看到的 Payload；后续扩展仍可能继续修改。Pi 持久化的 System Message/工具声明只会作为 Native fallback 展示，不会被当成已观测到的 Provider 请求事实。
+- **不保存完整请求**：不保存请求头、凭证、普通对话消息或整份 Provider Payload。离线导入始终留在本地；JSONL 会话由 Pi 管理，Viewer 缓存仅驻留内存。
 
-会话文件由 Pi 管理，Viewer 不使用独立数据库；会话目录和响应缓存仅驻留内存。开发服务和独立服务会在终端输出带访问令牌的启动链接。
+`npm run check:sessions` 可对照 Pi 投影检查原生状态重放，并报告解析或 Unknown 状态诊断；不会修改原始会话文件。
 
-`npm run check:sessions` 对照 Pi 原生投影验证系统状态重放，报告未知状态和解析诊断。不修改原始 JSONL。
+## 许可证
 
-## 本地开发
-
-需要 Node.js 26 LTS 或更新版本。完整验证前执行 `npx playwright install chromium`。
-
-```bash
-npm install
-npm run dev        # Web 开发服务器
-npm test           # 单元与集成测试
-npm run build      # 构建 Web 静态资产与扩展产物
-npm run verify     # 完整验证套件
-npm run test:ui    # 浏览器端到端测试（需安装 Playwright Chromium）
-npm run capture:preview # 刷新 assets/gallery-preview.webp（需安装 cwebp）
-```
-
-扩展模式直接使用 Pi 当前 `SessionManager.getSessionDir()`，因此遵循实际 CLI/运行时选择。独立服务的回退查找顺序为：`PI_CODING_AGENT_SESSION_DIR` → `PI_CODING_AGENT_DIR/settings.json` → `PI_CODING_AGENT_DIR/sessions`（未设置 `PI_CODING_AGENT_DIR` 时使用 `~/.pi/agent`）。
-
-单元测试中还会启动真实 Pi CLI，连接本地模拟的 OpenAI 兼容提供商，验证多轮提示词、工具执行、会话新建与恢复，不调用收费模型服务。
+项目源码采用 MIT 许可证。发布产物还包含第三方组件，其许可证文本随 `THIRD_PARTY_LICENSES.md` 和生成的 `dist/web/licenses.md` 一并分发。

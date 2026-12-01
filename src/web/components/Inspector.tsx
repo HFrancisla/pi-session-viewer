@@ -6,6 +6,8 @@ import {
 } from 'lucide-react'
 import { useState, type ReactNode } from 'react'
 import { formatClock, formatDateTime, formatDuration } from '../../core/format'
+import { computeLineDiff, formatDiffLineTooltip } from '../../core/prompt-diff'
+import { diffToolDefinitions, type ToolDefinitionChange } from '../../core/tool-definition-diff'
 import type { ToolDeclarationWithSource, TimelineEvent } from '../../core/types'
 import { getToolProvenanceLabel, resolveToolProvenance, sanitizeToolForApi } from '../../core/tool-provenance'
 import { PromptDiffView } from './PromptDiffView'
@@ -85,7 +87,7 @@ function ToolDefinitionsView({ tools }: { tools: ToolDeclarationWithSource[] }) 
         return (
           <InspectorSection
             key={tool.name}
-            titleHint={provenance.displayPath ?? undefined}
+            {...(provenance.displayPath !== undefined ? { titleHint: provenance.displayPath } : {})}
             title={(
               <>
                 <code>{tool.name}</code>
@@ -106,43 +108,131 @@ function ToolDefinitionsView({ tools }: { tools: ToolDeclarationWithSource[] }) 
   )
 }
 
-// 原生分区直接读取记录值，不再从完整提示词反推结构。
-const sectionTitles = new Map([
-  ['preamble', 'Base Template'],
-  ['tools', 'Available Tools'],
-  ['rules', 'Guidelines'],
-  ['docs', 'System Documentation'],
-  ['addendum', 'Append Instructions'],
-  ['project_context', 'Project Context'],
-  ['skills', 'Skills'],
-  ['cwd', 'Working Directory'],
-  ['mcp_servers', 'MCP Servers'],
-])
+function toolChangeLines(change: ToolDefinitionChange) {
+  if (change.type === 'added') {
+    return JSON.stringify(change.current, null, 2).split('\n').map(text => ({ type: 'added' as const, text }))
+  }
+  if (change.type === 'removed') {
+    return JSON.stringify(change.previous, null, 2).split('\n').map(text => ({ type: 'removed' as const, text }))
+  }
+  return computeLineDiff(
+    JSON.stringify(change.previous, null, 2),
+    JSON.stringify(change.current, null, 2),
+  ).lines
+}
+
+function ToolDefinitionsDiffView({ event }: { event: TimelineEvent }) {
+  const { t } = useI18n()
+  const current = event.effectiveState?.tools?.tools
+  const previous = event.effectiveState?.previousTools?.tools
+  if (!current || !previous) return null
+
+  const changes = diffToolDefinitions(previous, current)
+  const added = changes.filter(change => change.type === 'added').length
+  const removed = changes.filter(change => change.type === 'removed').length
+  const changed = changes.filter(change => change.type === 'changed').length
+  const diffText = changes.flatMap(change => [
+    `${change.type === 'added' ? '+' : change.type === 'removed' ? '-' : '~'} ${change.name}`,
+    ...toolChangeLines(change).map(line => `${line.type === 'added' ? '+ ' : line.type === 'removed' ? '- ' : '  '}${line.text}`),
+  ]).join('\n')
+
+  return (
+    <div className="content-view diff-view tool-diff-view">
+      <div className="content-header-toolbar">
+        <div className="prompt-diff-badges">
+          <span className={`diff-count-badge is-added${added === 0 ? ' is-dim' : ''}`} title={t.inspector.diff.addedTools(added)}>+{added}</span>
+          <span className={`diff-count-badge is-removed${removed === 0 ? ' is-dim' : ''}`} title={t.inspector.diff.removedTools(removed)}>-{removed}</span>
+          <span className={`diff-count-badge is-changed${changed === 0 ? ' is-dim' : ''}`} title={t.inspector.diff.changedTools(changed)}>~{changed}</span>
+        </div>
+        <CopyButton text={diffText} label={t.inspector.diff.copyDiff} disabled={changes.length === 0} />
+      </div>
+      {changes.length === 0 ? (
+        <div className="prompt-diff-empty">
+          <Info size={20} />
+          <p>{t.inspector.diff.noChanges}</p>
+        </div>
+      ) : (
+        <div className="tool-definition-diff-list">
+          {changes.map(change => {
+            const label = change.type === 'added'
+              ? t.inspector.diff.toolAdded
+              : change.type === 'removed'
+                ? t.inspector.diff.toolRemoved
+                : t.inspector.diff.toolChanged
+            const symbol = change.type === 'added' ? '+' : change.type === 'removed' ? '-' : '~'
+            return (
+              <InspectorSection
+                key={`${change.type}:${change.name}`}
+                title={<><span className={`tool-diff-symbol is-${change.type}`}>{symbol}</span><code>{change.name}</code></>}
+                meta={label}
+              >
+                <div className="diff-table">
+                  {toolChangeLines(change).map((line, index) => (
+                    <div
+                      key={index}
+                      className={`diff-row diff-row--${line.type}`}
+                      title={formatDiffLineTooltip(line, {
+                        current: t.inspector.diff.currentSuffix,
+                        baseline: t.inspector.diff.baselineSuffix,
+                      })}
+                    >
+                      <span className="diff-sign" aria-hidden="true">
+                        {line.type === 'added' ? '+' : line.type === 'removed' ? '-' : ' '}
+                      </span>
+                      <span className="diff-content">{line.text || ' '}</span>
+                    </div>
+                  ))}
+                </div>
+              </InspectorSection>
+            )
+          })}
+        </div>
+      )}
+    </div>
+  )
+}
+
+// 原生分区标题直接使用分区名；基础模板没有外层标签，因此保留语义名称。
+function promptSectionTitle(name: string, localizeTitle: (title: string) => string): string {
+  return name === 'preamble' ? localizeTitle('Base Template') : name
+}
+
 
 function PromptCompositionView({ event }: { event: TimelineEvent }) {
   const { t, localizeTitle } = useI18n()
   const labels = t.inspector.state
-  const message = event.persistedState?.message
-  const sections = Object.entries(message?.sections ?? {})
-  const recorded = message ? (typeof message.content === 'string' ? message.content : JSON.stringify(message.content, null, 2)) : ''
-  const forced = event.observation?.forcedPrompt
+  const effective = event.effectiveState?.prompt
+  const items = (effective?.composition ?? []).flatMap((part, index) => {
+    if (part.kind === 'section') {
+      return [{
+        id: `section:${part.instructionIndex}:${part.name}:${index}`,
+        title: promptSectionTitle(part.name, localizeTitle),
+        content: part.content,
+        hint: part.name,
+      }]
+    }
+    if (part.text.trim().length === 0) return []
+    return [{
+      id: `instruction:${part.instructionIndex}:${index}`,
+      title: part.role === 'developer' ? labels.developerInstruction : labels.systemInstruction,
+      content: part.text,
+      hint: effective?.source === 'native-fallback' ? labels.nativeFallbackNote : labels.requestInstructionNote,
+    }]
+  })
 
-  if (!sections.length && forced === undefined) {
+  if (items.length === 0) {
+    const empty = effective
+      ? (effective.text === '' ? labels.emptyPrompt : effective.text)
+      : labels.unknown
     return (
       <div className="prompt-composition">
-        <div className="content-body-wrap event--system-prompt" title={labels.promptNote}>
-          <pre>{message ? recorded || labels.emptyPrompt : labels.unknown}</pre>
+        <div className="content-body-wrap event--system-prompt">
+          <pre>{empty}</pre>
         </div>
       </div>
     )
   }
-  const items = [
-    ...(recorded ? [{ id: 'content', title: labels.recordedContent, content: recorded, hint: labels.promptNote }] : []),
-    ...sections.flatMap(([name, content]) => content === null ? [] : [{
-      id: 'section:' + name, title: localizeTitle(sectionTitles.get(name) ?? name), content, hint: name,
-    }]),
-    ...(forced !== undefined ? [{ id: 'forced', title: labels.forcedPrompt, content: forced, hint: labels.forcedNote }] : []),
-  ]
+
   return (
     <div className="prompt-composition">
       {items.map((item) => (
@@ -153,10 +243,26 @@ function PromptCompositionView({ event }: { event: TimelineEvent }) {
           meta={t.common.chars(item.content.length)}
         >
           <div className="content-body-wrap event--system-prompt">
-            <pre>{item.id === 'forced' && item.content === '' ? labels.emptyForcedPrompt : item.content}</pre>
+            <pre>{item.content === '' ? labels.emptyPrompt : item.content}</pre>
           </div>
         </InspectorSection>
       ))}
+    </div>
+  )
+}
+
+function NativeFallbackNotice({ event }: { event: TimelineEvent }) {
+  const { t } = useI18n()
+  const source = event.kind === 'system-prompt'
+    ? event.effectiveState?.prompt?.source
+    : event.kind === 'tool-definitions'
+      ? event.effectiveState?.tools?.source
+      : undefined
+  if (source !== 'native-fallback') return null
+  return (
+    <div className="native-fallback-notice" role="note">
+      <Info size={16} aria-hidden="true" />
+      <span>{t.inspector.state.nativeFallbackNote}</span>
     </div>
   )
 }
@@ -257,6 +363,7 @@ function EventContentView({ event, onJumpToEntry }: { event: TimelineEvent; onJu
   const { t } = useI18n()
   const content = event.content ?? ''
   const totalChars = content.length
+  const visibleContent = content || (event.kind === 'system-prompt' ? t.inspector.state.emptyPrompt : t.inspector.views.noContent)
 
   return (
     <div className="content-view">
@@ -269,14 +376,14 @@ function EventContentView({ event, onJumpToEntry }: { event: TimelineEvent; onJu
             entryId={event.contextEdit.targetEntryId}
             label={t.timeline.jumpToTarget}
             disabled={!event.contextEdit.targetOnBranch}
-            onJump={onJumpToEntry}
+            {...(onJumpToEntry ? { onJump: onJumpToEntry } : {})}
           />
         )}
         {event.contextExclusion?.editId && (
           <ContextJumpButton
             entryId={event.contextExclusion.editId}
             label={t.timeline.jumpToRemovingEdit}
-            onJump={onJumpToEntry}
+            {...(onJumpToEntry ? { onJump: onJumpToEntry } : {})}
           />
         )}
         <CopyButton text={content} />
@@ -285,7 +392,7 @@ function EventContentView({ event, onJumpToEntry }: { event: TimelineEvent; onJu
       <div
         className={`content-body-wrap event--${event.kind}${event.isError ? ' is-error' : ''}`}
       >
-        <pre>{content || t.inspector.views.noContent}</pre>
+        <pre>{visibleContent}</pre>
       </div>
     </div>
   )
@@ -318,14 +425,15 @@ export function Inspector({ event, cwd, onJumpToEvent, onJumpToEntry }: Inspecto
   const [tab, setTab] = useState<InspectorTab>('content')
   const tools = event?.toolDefinitions ?? []
   const isSystemPrompt = event?.kind === 'system-prompt'
-  const hasResolvedSystemPrompt = isSystemPrompt && Boolean(event?.persistedState)
-  const hasComposition = isSystemPrompt || event?.observation?.forcedPrompt !== undefined
+  const hasResolvedSystemPrompt = isSystemPrompt && Boolean(event?.effectiveState?.prompt)
+  const hasComposition = isSystemPrompt
   const isToolDef = event?.kind === 'tool-definitions'
+  const hasToolDiff = isToolDef && Boolean(event?.effectiveState?.tools && event?.effectiveState?.previousTools)
   const tabs: TabOption<InspectorTab>[] = [
     { value: 'overview', label: t.inspector.tabs.overview },
     ...(hasComposition ? [{ value: 'composition' as const, label: t.inspector.tabs.composition }] : []),
     { value: 'content', label: t.inspector.tabs.content },
-    ...(hasResolvedSystemPrompt ? [{ value: 'diff' as const, label: t.inspector.tabs.diff }] : []),
+    ...(hasResolvedSystemPrompt || hasToolDiff ? [{ value: 'diff' as const, label: t.inspector.tabs.diff }] : []),
     { value: 'raw', label: t.inspector.tabs.raw },
   ]
   const activeTab = tabs.some((item) => item.value === tab) ? tab : 'content'
@@ -352,18 +460,21 @@ export function Inspector({ event, cwd, onJumpToEvent, onJumpToEntry }: Inspecto
           <TabList items={tabs} value={activeTab} onChange={setTab} label={t.inspector.heading} idPrefix="inspector-tab" panelId="inspector-tabpanel" />
 
           <div className="inspector-body" role="tabpanel" id="inspector-tabpanel" aria-labelledby={`inspector-tab-${activeTab}`} tabIndex={0}>
+            <NativeFallbackNotice event={event} />
             {activeTab === 'overview' ? (
               <EventOverview event={event} />
             ) : activeTab === 'composition' && event ? (
               <PromptCompositionView key={event.id} event={event} />
             ) : activeTab === 'diff' && event ? (
-              <PromptDiffView key={event.id} event={event} cwd={cwd} />
+              isToolDef
+                ? <ToolDefinitionsDiffView key={event.id} event={event} />
+                : <PromptDiffView key={event.id} event={event} {...(cwd !== undefined ? { cwd } : {})} />
             ) : activeTab === 'raw' ? (
               <EventRawView event={event} />
             ) : isToolDef ? (
               <>{tools.length ? <ToolDefinitionsView tools={tools} /> : <div className="content-body-wrap event--tool-definitions"><pre>{t.inspector.state.noTools}</pre></div>}</>
             ) : (
-              <EventContentView event={event} onJumpToEntry={onJumpToEntry} />
+              <EventContentView event={event} {...(onJumpToEntry ? { onJumpToEntry } : {})} />
             )}
           </div>
         </>

@@ -1,18 +1,32 @@
+import assert from 'node:assert/strict'
 import { describe, expect, it } from 'vitest'
-import { extractSubagentReference, extractSubagentReferences, subagentTargetCandidates } from './subagent-detector'
+import {
+  extractSubagentReference,
+  extractSubagentReferences,
+  normalizeSessionRelativePath,
+  subagentTargetCandidates,
+} from './subagent-detector'
 import { decodeSessionToken } from './session-token'
 
 describe('subagent-detector', () => {
+  it('matches the parent directory only on path-segment boundaries', () => {
+    const parent = '--work--/parent.jsonl'
+
+    expect(normalizeSessionRelativePath('/tmp/--work--/child.jsonl', parent)).toBe('--work--/child.jsonl')
+    expect(normalizeSessionRelativePath('/tmp/prefix--work--/child.jsonl', parent)).toBe('tmp/prefix--work--/child.jsonl')
+    expect(normalizeSessionRelativePath('--work--copy/child.jsonl', parent)).toBe('--work--/--work--copy/child.jsonl')
+  })
+
   it('detects subagent reference from toolCall arguments object', () => {
     const ref = extractSubagentReference(
       'subagent',
       { agent: 'code-reviewer', task: 'Review changes', sessionFile: 'subagent-artifacts/review-1.jsonl' },
     )
-    expect(ref).toBeDefined()
-    expect(ref?.agentName).toBe('code-reviewer')
-    expect(ref?.task).toBe('Review changes')
-    expect(ref?.targetFile).toBe('subagent-artifacts/review-1.jsonl')
-    expect(decodeSessionToken(ref!.token)).toBe('subagent-artifacts/review-1.jsonl')
+    assert.ok(ref, 'expected a subagent reference')
+    expect(ref.agentName).toBe('code-reviewer')
+    expect(ref.task).toBe('Review changes')
+    expect(ref.targetFile).toBe('subagent-artifacts/review-1.jsonl')
+    expect(decodeSessionToken(ref.token)).toBe('subagent-artifacts/review-1.jsonl')
   })
 
   it('detects subagent reference from toolResult json content', () => {
@@ -48,7 +62,7 @@ describe('subagent-detector', () => {
 
   it('returns undefined for non-subagent tool calls', () => {
     const ref = extractSubagentReference(
-      'read_file',
+      'read',
       { path: 'src/index.ts' },
       'file contents here...',
     )
@@ -57,7 +71,7 @@ describe('subagent-detector', () => {
 
   it('does not treat generic session-looking fields from an unrelated tool as a subagent', () => {
     const ref = extractSubagentReference(
-      'read_file',
+      'read',
       { path: 'metadata.json' },
       JSON.stringify({ sessionPath: 'subagent-artifacts/not-a-child.jsonl', agent: 'incidental' }),
       { sessionFile: 'subagent-artifacts/also-not-a-child.jsonl' },
@@ -84,11 +98,11 @@ describe('subagent-detector', () => {
       },
       '--project--/2026-09-19_abc.jsonl',
     )
-    expect(ref).toBeDefined()
-    expect(ref?.agentName).toBe('delegate')
-    expect(ref?.task).toBe('Say hello to user') // unredacted from args
-    expect(ref?.targetFile).toBe('--project--/2026-09-19_abc/7df2/run-0/session.jsonl')
-    expect(decodeSessionToken(ref!.token)).toBe('--project--/2026-09-19_abc/7df2/run-0/session.jsonl')
+    assert.ok(ref, 'expected a subagent reference from result details')
+    expect(ref.agentName).toBe('delegate')
+    expect(ref.task).toBe('Say hello to user') // unredacted from args
+    expect(ref.targetFile).toBe('--project--/2026-09-19_abc/7df2/run-0/session.jsonl')
+    expect(decodeSessionToken(ref.token)).toBe('--project--/2026-09-19_abc/7df2/run-0/session.jsonl')
   })
 
   it('uses artifact JSONL as a fallback when details have no child Session result', () => {
@@ -108,7 +122,7 @@ describe('subagent-detector', () => {
   })
 
   it('detects multiple subagents from details.results array', () => {
-    const refs = extractSubagentReference(
+    const refs = extractSubagentReferences(
       'subagent',
       undefined,
       'Fleet completed',
@@ -128,8 +142,10 @@ describe('subagent-detector', () => {
         ],
       },
     )
-    expect(refs).toBeDefined()
-    expect(refs?.agentName).toBe('worker-1')
+    expect(refs).toEqual([
+      expect.objectContaining({ agentName: 'worker-1', task: 'Task 1' }),
+      expect.objectContaining({ agentName: 'worker-2', task: 'Task 2' }),
+    ])
   })
 
   it('parses a JSON result string that carries the reference', () => {
@@ -154,7 +170,7 @@ describe('subagent-detector', () => {
 
   it('skips prose that only starts with a brace', () => {
     const ref = extractSubagentReference(
-      'read_file',
+      'read',
       { path: 'subagent-artifacts/real.jsonl' },
       `{ not json at all: ${'body '.repeat(1_000)}`,
     )

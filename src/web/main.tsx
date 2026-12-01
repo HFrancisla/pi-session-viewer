@@ -6,7 +6,10 @@ import { CopyFeedbackProvider } from './components/CopyButton'
 import { I18nProvider } from './i18n'
 import './styles.css'
 
-createRoot(document.getElementById('root')!).render(
+const root = document.getElementById('root')
+if (!root) throw new Error('Viewer root element is missing.')
+
+createRoot(root).render(
   <StrictMode>
     <I18nProvider>
       <CopyFeedbackProvider>

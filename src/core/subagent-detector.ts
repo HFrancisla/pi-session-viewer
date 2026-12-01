@@ -1,9 +1,6 @@
 import { encodeSessionToken } from './session-token'
 import type { RawObject, SubagentReference } from './types'
-
-function isObject(value: unknown): value is RawObject {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
+import { isObject } from './value'
 
 function stringValue(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined
@@ -29,10 +26,21 @@ export function normalizeSessionRelativePath(rawPath: string, parentSourcePath?:
     const parentDir = parentCleaned.includes('/') ? parentCleaned.slice(0, parentCleaned.lastIndexOf('/')) : ''
 
     if (parentDir) {
-      if (cleaned.includes(parentDir)) {
-        return cleaned.slice(cleaned.indexOf(parentDir)).replace(/^\/+/, '')
+      const directMatch = cleaned === parentDir || cleaned.startsWith(`${parentDir}/`)
+      const nestedMarker = `/${parentDir}/`
+      const nestedMatch = cleaned.indexOf(nestedMarker)
+      const trailingMatch = cleaned.endsWith(`/${parentDir}`)
+        ? cleaned.length - parentDir.length
+        : -1
+      const parentStart = directMatch
+        ? 0
+        : nestedMatch >= 0
+          ? nestedMatch + 1
+          : trailingMatch
+      if (parentStart >= 0) {
+        return cleaned.slice(parentStart).replace(/^\/+/, '')
       }
-      if (!cleaned.startsWith(parentDir) && !cleaned.startsWith('/')) {
+      if (!directMatch && !cleaned.startsWith('/')) {
         return `${parentDir}/${cleaned.replace(/^\.\//, '')}`
       }
     }
@@ -171,10 +179,10 @@ function createReferenceFromItem(
   return {
     targetFile: normalizedFile,
     token,
-    agentName,
-    task,
-    sessionName,
-    runId,
+    ...(agentName !== undefined ? { agentName } : {}),
+    ...(task !== undefined ? { task } : {}),
+    ...(sessionName !== undefined ? { sessionName } : {}),
+    ...(runId !== undefined ? { runId } : {}),
   }
 }
 
@@ -317,8 +325,8 @@ export function extractSubagentReferences(
       addReference({
         targetFile: normalized,
         token: encodeSessionToken(normalized),
-        agentName,
-        task,
+        ...(agentName !== undefined ? { agentName } : {}),
+        ...(task !== undefined ? { task } : {}),
       })
     }
   }

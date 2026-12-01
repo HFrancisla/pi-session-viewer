@@ -1,7 +1,10 @@
 import { readFileSync } from 'node:fs'
+import assert from 'node:assert/strict'
 import path from 'node:path'
 import { describe, expect, it } from 'vitest'
+import { CURRENT_SESSION_VERSION } from '@earendil-works/pi-coding-agent'
 import { KNOWN_ENTRY_TYPES, parseSessionJsonl } from '../src/core/session-parser'
+import { SUPPORTED_SESSION_VERSION } from '../src/core/types'
 import { buildSessionView } from '../src/core/session-view'
 import type { RawObject } from '../src/core/types'
 import { PI_PACKAGE_DIR, PI_VERSION } from './helpers/pi-runtime'
@@ -25,7 +28,19 @@ interface DocExample {
 function extractJsonExamples(markdown: string): DocExample[] {
   const examples: DocExample[] = []
   for (const block of markdown.matchAll(/```json\n([\s\S]*?)```/g)) {
-    for (const line of block[1].split('\n')) {
+    const source = block[1]
+    assert.ok(source, 'expected a JSON example block')
+    const trimmedBlock = source.trim()
+    try {
+      const parsed: unknown = JSON.parse(trimmedBlock)
+      if (parsed && typeof parsed === 'object' && typeof (parsed as RawObject).type === 'string') {
+        examples.push({ type: (parsed as RawObject).type as string, line: trimmedBlock })
+        continue
+      }
+    } catch {
+      // A block may be JSONL or contain Pi documentation placeholders such as `{...}`.
+    }
+    for (const line of source.split('\n')) {
       const trimmed = line.trim()
       if (!trimmed.startsWith('{')) continue
       let parsed: unknown
@@ -54,11 +69,21 @@ function parseExample(example: DocExample) {
 }
 
 describe(`Pi contract: session entry types documented by Pi ${PI_VERSION}`, () => {
+  it("supports exactly Pi's current session format version", () => {
+    expect(SUPPORTED_SESSION_VERSION).toBe(CURRENT_SESSION_VERSION)
+  })
+
   it('finds the documented examples (guards against a documentation layout change)', () => {
     expect(EXAMPLES.length).toBeGreaterThan(8)
     expect(EXAMPLE_TYPES).toContain('message')
     expect(EXAMPLE_TYPES).toContain('context_edit')
     expect(EXAMPLE_TYPES).toContain('usage')
+  })
+
+  it('parses multiline fenced JSON examples instead of silently dropping them', () => {
+    const markdown = ['```json', '{', '  "type": "custom",', '  "id": "x"', '}', '```'].join('\n')
+    const json = ['{', '  "type": "custom",', '  "id": "x"', '}'].join('\n')
+    expect(extractJsonExamples(markdown)).toEqual([{ type: 'custom', line: json }])
   })
 
   it('models every entry type Pi documents', () => {
@@ -81,9 +106,15 @@ describe(`Pi contract: session entry types documented by Pi ${PI_VERSION}`, () =
     }
   })
 
-  it('gives every documented entry type a real timeline title', () => {
+  it('gives every displayable documented entry type a real timeline title and hides persisted system messages', () => {
     for (const example of ENTRY_EXAMPLES) {
-      const view = buildSessionView(parseExample(example))
+      const parsed = parseExample(example)
+      const view = buildSessionView(parsed)
+      const rawMessage = parsed.entries[0]?.raw.message as RawObject | undefined
+      if (example.type === 'message' && rawMessage?.role === 'system') {
+        expect(view.events, 'persisted system messages are internal evidence, not request facts').toEqual([])
+        continue
+      }
       const titles = view.events.map((event) => event.title)
       expect(titles.length, `type "${example.type}" produced no events`).toBeGreaterThan(0)
       expect(titles.join(' | '), `type "${example.type}" fell back to an unknown label`).not.toContain('Unknown event:')

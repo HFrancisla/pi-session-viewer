@@ -1,12 +1,14 @@
+import { SUPPORTED_SESSION_VERSION } from './types'
 import type {
   BranchOption,
   ParsedEntry,
   ParsedSession,
   ParseWarning,
-  RawObject,
   SessionHeader,
 } from './types'
-import { truncate } from './format'
+import { messageContentText, truncate } from './format'
+import { isPiSystemMessage } from './pi-system-message'
+import { isObject, stringValue } from './value'
 
 /**
  * Entry types this parser models. Asserted against Pi's own
@@ -27,32 +29,55 @@ export const KNOWN_ENTRY_TYPES = new Set([
   'session_info',
 ])
 
-function isObject(value: unknown): value is RawObject {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
+export function hasValidSessionReplayPayload(type: string, raw: Record<string, unknown>): boolean {
+  if (type === 'message') {
+    if (!isObject(raw.message)) return false
+    return raw.message.role !== 'system' || isPiSystemMessage(raw.message)
+  }
+  if (type === 'compaction') {
+    return raw.systemMessage === undefined || isPiSystemMessage(raw.systemMessage)
+  }
+  if (type === 'context_edit') {
+    if (!stringValue(raw.targetId)?.trim()) return false
+    if (raw.replacement === null) return true
+    if (!isObject(raw.replacement) || !Object.hasOwn(raw.replacement, 'content')) return false
+    return typeof raw.replacement.content === 'string' || Array.isArray(raw.replacement.content)
+  }
+  return true
 }
 
-function stringValue(value: unknown): string | undefined {
-  return typeof value === 'string' ? value : undefined
+export function readSessionEntryIdentity(
+  raw: Record<string, unknown>,
+): Pick<ParsedEntry, 'id' | 'parentId' | 'type' | 'timestamp'> | undefined {
+  const id = stringValue(raw.id)
+  const type = stringValue(raw.type)
+  const parentId = raw.parentId === null ? null : stringValue(raw.parentId)
+  const timestamp = stringValue(raw.timestamp)
+  if (!id?.trim() || !type?.trim() || parentId === undefined || parentId?.trim().length === 0 || !timestamp?.trim()) {
+    return undefined
+  }
+  return { id, parentId, type, timestamp }
 }
 
-function contentText(content: unknown): string {
-  if (typeof content === 'string') return content
-  if (!Array.isArray(content)) return ''
-
-  return content
-    .map((block) => {
-      if (!isObject(block)) return ''
-      if (block.type === 'text') return stringValue(block.text) ?? ''
-      if (block.type === 'thinking') return stringValue(block.thinking) ?? ''
-      if (block.type === 'image') return `[Image ${stringValue(block.mimeType) ?? 'unknown format'}]`
-      return ''
-    })
-    .filter(Boolean)
-    .join('\n\n')
+export function isValidSessionHeader(value: unknown): value is SessionHeader {
+  if (!isObject(value)) return false
+  return value.type === 'session'
+    && value.version === SUPPORTED_SESSION_VERSION
+    && typeof value.id === 'string'
+    && value.id.trim().length > 0
+    && typeof value.timestamp === 'string'
+    && value.timestamp.trim().length > 0
+    && typeof value.cwd === 'string'
+    && value.cwd.trim().length > 0
+    && (value.parentSession === undefined
+      || (typeof value.parentSession === 'string' && value.parentSession.trim().length > 0))
 }
 
-export function getPath(entries: ParsedEntry[], leafId: string, warnings?: ParseWarning[]): ParsedEntry[] {
-  const byId = new Map(entries.map((entry) => [entry.id, entry]))
+function getPathFromIndex(
+  byId: ReadonlyMap<string, ParsedEntry>,
+  leafId: string,
+  warnings?: ParseWarning[],
+): ParsedEntry[] {
   const path: ParsedEntry[] = []
   const seen = new Set<string>()
   let cursor: ParsedEntry | undefined = byId.get(leafId)
@@ -69,16 +94,28 @@ export function getPath(entries: ParsedEntry[], leafId: string, warnings?: Parse
     cursor = cursor.parentId ? byId.get(cursor.parentId) : undefined
   }
 
-  const orderedPath: ParsedEntry[] = []
-  for (let index = path.length - 1; index >= 0; index -= 1) orderedPath.push(path[index])
-  return orderedPath
+  return path.toReversed()
 }
 
-function buildBranches(entries: ParsedEntry[], currentLeafId: string | null): BranchOption[] {
+export function createSessionPathResolver(entries: ParsedEntry[]) {
+  const byId = new Map(entries.map((entry) => [entry.id, entry]))
+  return (leafId: string, warnings?: ParseWarning[]): ParsedEntry[] => getPathFromIndex(byId, leafId, warnings)
+}
+
+export function getPath(entries: ParsedEntry[], leafId: string, warnings?: ParseWarning[]): ParsedEntry[] {
+  return createSessionPathResolver(entries)(leafId, warnings)
+}
+
+function buildBranches(
+  entries: ParsedEntry[],
+  currentLeafId: string | null,
+): BranchOption[] {
   if (!entries.length) return []
+  const byId = new Map(entries.map((entry) => [entry.id, entry]))
   const parentIds = new Set(entries.map((entry) => entry.parentId).filter((value): value is string => Boolean(value)))
   const leaves = entries.filter((entry) => !parentIds.has(entry.id))
   const labelByTarget = new Map<string, string>()
+  const nearestLabelByEntry = new Map<string, string | undefined>()
 
   for (const entry of entries) {
     if (entry.type === 'label') {
@@ -88,28 +125,79 @@ function buildBranches(entries: ParsedEntry[], currentLeafId: string | null): Br
     }
   }
 
+  const nearestLabel = (leafId: string): string | undefined => {
+    const chain: ParsedEntry[] = []
+    const seen = new Set<string>()
+    let cursor = byId.get(leafId)
+    let resolved: string | undefined
+
+    while (cursor) {
+      if (nearestLabelByEntry.has(cursor.id)) {
+        resolved = nearestLabelByEntry.get(cursor.id)
+        break
+      }
+      if (seen.has(cursor.id)) break
+      seen.add(cursor.id)
+      chain.push(cursor)
+      const label = labelByTarget.get(cursor.id)
+      if (label) {
+        resolved = label
+        break
+      }
+      cursor = cursor.parentId ? byId.get(cursor.parentId) : undefined
+    }
+    for (const entry of chain) nearestLabelByEntry.set(entry.id, resolved)
+    return resolved
+  }
+
   const ordered = leaves.sort((a, b) => {
     if (a.id === currentLeafId) return -1
     if (b.id === currentLeafId) return 1
-    return (b.timestamp ?? '').localeCompare(a.timestamp ?? '')
+    return b.timestamp.localeCompare(a.timestamp)
   })
 
   return ordered.map((leaf, index) => {
-    const path = getPath(entries, leaf.id)
-    let named: string | undefined
-    for (let pathIndex = path.length - 1; pathIndex >= 0 && !named; pathIndex -= 1) {
-      named = labelByTarget.get(path[pathIndex].id)
-    }
+    const named = nearestLabel(leaf.id)
     const isCurrent = leaf.id === currentLeafId
     let label = named
     if (!label) label = isCurrent ? 'Current branch' : `Historical branch ${index + (currentLeafId ? 0 : 1)}`
     return {
       leafId: leaf.id,
       label,
+      labelSource: named ? 'recorded' : 'generated',
       timestamp: leaf.timestamp,
       isCurrent,
     }
   })
+}
+
+function warnParentCycles(entries: ParsedEntry[], warnings: ParseWarning[]): void {
+  const byId = new Map(entries.map((entry) => [entry.id, entry]))
+  const resolved = new Set<string>()
+
+  for (const entry of entries) {
+    if (resolved.has(entry.id)) continue
+    const chain: ParsedEntry[] = []
+    const position = new Map<string, number>()
+    let cursor: ParsedEntry | undefined = entry
+
+    while (cursor && !resolved.has(cursor.id)) {
+      const cycleStart = position.get(cursor.id)
+      if (cycleStart !== undefined) {
+        warnings.push({
+          code: 'cycle',
+          line: cursor.line,
+          message: `Cycle detected at line ${cursor.line} on parentId; path stopped here.`,
+        })
+        break
+      }
+      position.set(cursor.id, chain.length)
+      chain.push(cursor)
+      cursor = cursor.parentId ? byId.get(cursor.parentId) : undefined
+    }
+
+    for (const item of chain) resolved.add(item.id)
+  }
 }
 
 export function parseSessionJsonl(content: string, sourceName = 'Local file'): ParsedSession {
@@ -136,15 +224,36 @@ export function parseSessionJsonl(content: string, sourceName = 'Local file'): P
       continue
     }
 
-    if (!header && raw.type === 'session') {
-      header = raw as SessionHeader
+    if (raw.type === 'session') {
+      if (lineNumber !== 1) {
+        const message = header
+          ? `Unexpected additional session header at line ${lineNumber}; skipped.`
+          : `Session header must be the first line; header at line ${lineNumber} was skipped.`
+        warnings.push({ code: 'invalid-header', line: lineNumber, message })
+      } else if (isValidSessionHeader(raw)) {
+        header = raw
+      } else {
+        warnings.push({ code: 'invalid-header', line: lineNumber, message: `Line ${lineNumber} is not a valid session header; skipped.` })
+      }
       continue
     }
 
-    const id = stringValue(raw.id)
-    const type = stringValue(raw.type)
-    if (!id || !type) {
-      warnings.push({ code: 'invalid-entry', line: lineNumber, message: `Line ${lineNumber} is missing id or type; skipped.` })
+    const identity = readSessionEntryIdentity(raw)
+    if (!identity) {
+      warnings.push({
+        code: 'invalid-entry',
+        line: lineNumber,
+        message: `Line ${lineNumber} does not match the current Pi session entry shape; skipped.`,
+      })
+      continue
+    }
+    const { id, parentId, type, timestamp } = identity
+    if (KNOWN_ENTRY_TYPES.has(type) && !hasValidSessionReplayPayload(type, raw)) {
+      warnings.push({
+        code: 'invalid-entry',
+        line: lineNumber,
+        message: `Line ${lineNumber} has an invalid ${type} payload for the current Pi session format; skipped.`,
+      })
       continue
     }
     if (seenIds.has(id)) {
@@ -158,15 +267,15 @@ export function parseSessionJsonl(content: string, sourceName = 'Local file'): P
 
     entries.push({
       id,
-      parentId: raw.parentId === null ? null : stringValue(raw.parentId) ?? null,
+      parentId,
       type,
-      timestamp: stringValue(raw.timestamp),
+      timestamp,
       line: lineNumber,
       raw,
     })
   }
 
-  if (!header) {
+  if (!header && !warnings.some((warning) => warning.code === 'invalid-header')) {
     warnings.unshift({ code: 'invalid-header', message: 'Missing session header entry; parsed remaining entries.' })
   }
 
@@ -182,7 +291,7 @@ export function parseSessionJsonl(content: string, sourceName = 'Local file'): P
   }
 
   const currentLeafId = entries.at(-1)?.id ?? null
-  if (currentLeafId) getPath(entries, currentLeafId, warnings)
+  warnParentCycles(entries, warnings)
   const branches = buildBranches(entries, currentLeafId)
   return {
     sourceName,
@@ -194,16 +303,16 @@ export function parseSessionJsonl(content: string, sourceName = 'Local file'): P
   }
 }
 
-export function getSessionFallbackTitle(session: ParsedSession): string {
+function getSessionFallbackTitle(session: ParsedSession): string {
   // The first user message on the current branch, read from the entry list. A
-  // title is shown on every render, so it must not build the whole view: that
-  // turned each render into O(session) work on multi-megabyte sessions.
+  // title is shown on every render, so this path must avoid building the full
+  // timeline view for multi-megabyte sessions.
   if (!session.currentLeafId) return session.sourceName
   for (const entry of getPath(session.entries, session.currentLeafId)) {
     if (entry.type !== 'message') continue
     const message = isObject(entry.raw.message) ? entry.raw.message : {}
     if (message.role !== 'user') continue
-    return truncate(contentText(message.content))
+    return truncate(messageContentText(message.content))
   }
   return session.sourceName
 }
@@ -212,8 +321,7 @@ export function getSessionTitle(session: ParsedSession): string {
   // Pi's getSessionName() uses the latest session_info entry only. An empty name
   // explicitly clears an older title, so we must stop at the first entry rather
   // than keep searching for an earlier non-empty name.
-  for (let index = session.entries.length - 1; index >= 0; index -= 1) {
-    const entry = session.entries[index]
+  for (const entry of session.entries.toReversed()) {
     if (entry.type !== 'session_info') continue
     const name = typeof entry.raw.name === 'string' ? entry.raw.name.trim() : ''
     return name || getSessionFallbackTitle(session)

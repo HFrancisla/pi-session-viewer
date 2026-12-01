@@ -16,14 +16,19 @@ function recordedPackageRoot(docs: string | null | undefined): string | undefine
     && lines.includes(`- Examples: ${root}/examples (extensions, custom tools, SDK)`) ? root : undefined
 }
 
-export function renderVanillaBaseline(baseline: VanillaBaseline, target: SystemMessage, cwd?: string): string {
+export function renderVanillaBaseline(baseline: VanillaBaseline, target?: SystemMessage, cwd?: string): string {
   const sections = { ...baseline.sections }
-  const packageRoot = recordedPackageRoot(target.sections?.docs) ?? '<pi-package>'
-  sections.docs = sections.docs.replaceAll('__PI_VIEWER_PACKAGE__', () => packageRoot)
+  const packageRoot = recordedPackageRoot(target?.sections?.docs) ?? '<pi-package>'
+  const docs = sections.docs
+  const workingDirectory = sections.cwd
+  if (docs === undefined || workingDirectory === undefined) {
+    throw new Error('Pi vanilla baseline must include docs and cwd sections.')
+  }
+  sections.docs = docs.replaceAll('__PI_VIEWER_PACKAGE__', () => packageRoot)
   if (cwd !== undefined) {
-    sections.cwd = sections.cwd.replaceAll('__PI_VIEWER_CWD__', () => cwd.replace(/\\/g, '/'))
+    sections.cwd = workingDirectory.replaceAll('__PI_VIEWER_CWD__', () => cwd.replace(/\\/g, '/'))
   } else {
-    sections.cwd = sections.cwd.replaceAll('__PI_VIEWER_CWD__', '<cwd>')
+    sections.cwd = workingDirectory.replaceAll('__PI_VIEWER_CWD__', '<cwd>')
   }
   return getSystemMessageText({ role: 'system', content: '', sections, timestamp: 0 })
 }

@@ -7,28 +7,29 @@ on:
 
 permissions:
   contents: read
-  id-token: write
 
 jobs:
-  publish:
+  verify:
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - name: Setup Node
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
           node-version: 26
-          registry-url: https://registry.npmjs.org
-          package-manager-cache: false
+          cache: npm
 
-      - name: Verify tag matches package version
+      - name: Verify release ref
         shell: bash
         run: |
           PACKAGE_VERSION="$(node -p "require('./package.json').version")"
           test "$GITHUB_REF_NAME" = "v$PACKAGE_VERSION"
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
 
       - name: Install dependencies
         run: npm ci
@@ -39,5 +40,39 @@ jobs:
       - name: Verify
         run: npm run verify
 
+      - name: Pack verified release
+        run: |
+          mkdir release
+          npm pack --ignore-scripts --pack-destination release
+
+      - name: Upload verified package
+        uses: actions/upload-artifact@v7
+        with:
+          name: npm-package
+          path: release/*.tgz
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+
+      - name: Download verified package
+        uses: actions/download-artifact@v8
+        with:
+          name: npm-package
+          path: release
+
       - name: Publish
-        run: npm publish
+        run: npm publish release/*.tgz --ignore-scripts

@@ -1,149 +1,105 @@
-import { randomBytes } from 'node:crypto'
 import { startSessionHttpServer, type SessionHttpServer, type SessionHttpServerOptions } from '../server/http-server'
-
-type ServerControllerState = 'stopped' | 'starting' | 'running' | 'stopping'
+import { createAccessToken } from '../server/security'
 
 export interface SessionViewerPanel {
-  readonly host: string
-  readonly port: number
-  readonly token: string
   readonly url: string
 }
 
 export interface ServerControllerOptions {
-  sessionRoot: string
   webRoot: string
   version?: string
-  host?: string
-  port?: number
-  currentCwd?: string
   startServer?: (options: SessionHttpServerOptions) => Promise<SessionHttpServer>
   createToken?: () => string
   openBrowser?: (url: string) => Promise<void> | void
 }
 
 export interface ServerController {
-  start(cwd?: string, sessionRoot?: string): Promise<SessionViewerPanel>
+  start(sessionRoot: string, cwd?: string): Promise<SessionViewerPanel>
   stop(): Promise<void>
-  getState(): ServerControllerState
   getPanel(cwd?: string): SessionViewerPanel | undefined
-}
-
-function defaultToken(): string {
-  return randomBytes(32).toString('base64url')
 }
 
 function panelFromServer(server: SessionHttpServer, cwd?: string, serverCwd?: string): SessionViewerPanel {
   const hash = new URLSearchParams({ token: server.token })
   if (cwd && cwd !== serverCwd) hash.set('cwd', cwd)
   return {
-    host: server.host,
-    port: server.port,
-    token: server.token,
     url: `${server.url}/#${hash.toString()}`,
   }
 }
 
 export function createServerController(options: ServerControllerOptions): ServerController {
   const startServer = options.startServer ?? startSessionHttpServer
-  const createToken = options.createToken ?? defaultToken
-  let state: ServerControllerState = 'stopped'
+  const createToken = options.createToken ?? createAccessToken
   let server: SessionHttpServer | undefined
-  let panel: SessionViewerPanel | undefined
   let serverCwd: string | undefined
   let serverRoot: string | undefined
-  let activeCwd = options.currentCwd
-  let startPromise: Promise<SessionViewerPanel> | undefined
-  let stopPromise: Promise<void> | undefined
+  let activeCwd: string | undefined
+  let transition: Promise<void> = Promise.resolve()
+  let pendingStart: { sessionRoot: string; promise: Promise<SessionViewerPanel> } | undefined
+
+  const serialize = <T>(operation: () => Promise<T>): Promise<T> => {
+    const result = transition.then(operation)
+    transition = result.then(() => undefined, () => undefined)
+    return result
+  }
 
   const stopRunningServer = async (): Promise<void> => {
     const activeServer = server
     server = undefined
-    panel = undefined
     serverCwd = undefined
     serverRoot = undefined
     if (!activeServer) return
     await activeServer.close()
   }
 
-  const start = async (cwd?: string, sessionRoot?: string): Promise<SessionViewerPanel> => {
+  const start = (sessionRoot: string, cwd?: string): Promise<SessionViewerPanel> => {
     if (cwd) activeCwd = cwd
-    const requestedRoot = sessionRoot ?? options.sessionRoot
-    if (panel && state === 'running' && server) {
-      if (serverRoot === requestedRoot) return panelFromServer(server, activeCwd, serverCwd)
-      await stopRunningServer()
-      state = 'stopped'
-    }
-    if (startPromise) {
-      const started = await startPromise
-      if (serverRoot === requestedRoot) return started
-      await stopRunningServer()
-      state = 'stopped'
-    }
-    if (stopPromise) await stopPromise
+    if (pendingStart?.sessionRoot === sessionRoot) return pendingStart.promise
 
-    state = 'starting'
-    startPromise = (async () => {
-      try {
-        const serverCwdAtStart = activeCwd
-        const started = await startServer({
-          sessionRoot: requestedRoot,
-          webRoot: options.webRoot,
-          token: createToken(),
-          host: options.host,
-          port: options.port,
-          version: options.version,
-          currentCwd: serverCwdAtStart,
-        })
-        server = started
-        serverCwd = serverCwdAtStart
-        serverRoot = requestedRoot
-        panel = panelFromServer(started, activeCwd, serverCwd)
-        state = 'running'
-        if (options.openBrowser) {
-          try {
-            await options.openBrowser(panel.url)
-          } catch {
-            // Browser launch is best effort. The fixed Pi widget always exposes the URL.
-          }
-        }
-        return panel
-      } catch (error) {
-        state = 'stopped'
-        throw error
-      } finally {
-        startPromise = undefined
+    const serverCwdAtRequest = activeCwd
+    const result = serialize(async () => {
+      if (server) {
+        if (serverRoot === sessionRoot) return panelFromServer(server, activeCwd, serverCwd)
+        await stopRunningServer()
       }
-    })()
-    return startPromise
+
+      const started = await startServer({
+        sessionRoot,
+        webRoot: options.webRoot,
+        token: createToken(),
+        ...(options.version !== undefined ? { version: options.version } : {}),
+        ...(serverCwdAtRequest !== undefined ? { currentCwd: serverCwdAtRequest } : {}),
+      })
+      server = started
+      serverCwd = serverCwdAtRequest
+      serverRoot = sessionRoot
+      const panel = panelFromServer(started, activeCwd, serverCwd)
+      if (options.openBrowser) {
+        try {
+          await options.openBrowser(panel.url)
+        } catch {
+          // Browser launch is best effort. The fixed Pi widget always exposes the URL.
+        }
+      }
+      return panel
+    })
+    pendingStart = { sessionRoot, promise: result }
+    void result.then(
+      () => { if (pendingStart?.promise === result) pendingStart = undefined },
+      () => { if (pendingStart?.promise === result) pendingStart = undefined },
+    )
+    return result
   }
 
-  const stop = async (): Promise<void> => {
-    if (stopPromise) return stopPromise
-    if (startPromise) {
-      try {
-        await startPromise
-      } catch {
-        return
-      }
-    }
-    if (!server) {
-      state = 'stopped'
-      return
-    }
-    state = 'stopping'
-    stopPromise = stopRunningServer().finally(() => {
-      state = 'stopped'
-      stopPromise = undefined
-    })
-    return stopPromise
+  const stop = (): Promise<void> => {
+    pendingStart = undefined
+    return serialize(stopRunningServer)
   }
 
   return {
     start,
     stop,
-    getState: () => state,
-    getPanel: (cwd?: string) => state === 'running' && server
+    getPanel: (cwd?: string) => server
       ? panelFromServer(server, cwd ?? activeCwd, serverCwd)
       : undefined,
   }

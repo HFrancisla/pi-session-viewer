@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
+import assert from 'node:assert/strict'
 import { expect, it } from 'vitest'
 import { parseSessionJsonl } from '../src/core/session-parser'
 import { buildSessionView } from '../src/core/session-view'
@@ -19,6 +20,34 @@ interface RpcRecord {
   success?: boolean
   error?: string
   data?: { disposition?: string; cancelled?: boolean; commands?: Array<{ name: string }> }
+}
+
+interface StoredObservationData {
+  schemaVersion?: number
+  piVersion?: string
+  anchorEntryId?: string
+  assistantEntryId: string
+  system: { kind: string }
+  tools: { kind: string }
+  toolSources?: Array<{ name: string; sourceInfo?: unknown }>
+  payload?: unknown
+  messages?: unknown
+  input?: unknown
+}
+
+interface SessionEntryRecord {
+  id?: string
+  type?: string
+  customType?: string
+  message?: { role?: string; content?: unknown }
+  data?: StoredObservationData
+}
+
+type ObservationEntryRecord = SessionEntryRecord & { data: StoredObservationData }
+
+function observationEntries(entries: SessionEntryRecord[]): ObservationEntryRecord[] {
+  return entries.filter((entry): entry is ObservationEntryRecord =>
+    entry.customType === 'pi-session-viewer.observation' && entry.data !== undefined)
 }
 
 const projectRoot = path.resolve(fileURLToPath(new URL('..', import.meta.url)))
@@ -38,12 +67,24 @@ function completionChunk(delta: Record<string, unknown>, finishReason: string | 
  * There are no live provider credentials or external API calls. The fake provider
  * requests bash once, receives the actual tool result, then answers two user turns.
  */
-it.each([true, false])('真实 Pi 保留原生提示词、工具轮次（Viewer 加载：%s）', async (withViewer) => {
+it.each([
+  ['before', true],
+  ['after', true],
+  ['none', false],
+] as const)('真实 Pi 保留实际请求提示词、工具轮次（Viewer 顺序：%s）', async (viewerOrder, withViewer) => {
   const directory = await mkdtemp(path.join(tmpdir(), 'pi-viewer-live-'))
   const sessionDirectory = path.join(directory, 'sessions')
   const requestEvents = new EventEmitter()
   let retried = false
   const requests: Array<{ model?: string; messages?: Array<{ role?: string; content?: unknown }>; tools?: unknown[] }> = []
+  const requestForUser = (text: string) => {
+    const request = requests.find((candidate) => {
+      const latestUser = candidate.messages?.filter(message => message.role === 'user').at(-1)
+      return JSON.stringify(latestUser?.content).includes(text)
+    })
+    assert.ok(request, 'expected a provider request for ' + text)
+    return request
+  }
   const server = createServer(async (request, response) => {
     if (request.method !== 'POST' || request.url !== '/v1/chat/completions') {
       response.writeHead(404).end()
@@ -121,10 +162,22 @@ export default function(pi) {
     }
   });
   pi.on('before_provider_request', event => {
-    if (event.payload.messages?.[0]?.content === 'EXPLICIT_OVERRIDE') {
-      return { ...event.payload, messages: event.payload.messages.map((message, i) =>
+    let payload = event.payload;
+    if (payload.messages?.[0]?.content === 'EXPLICIT_OVERRIDE') {
+      payload = { ...payload, messages: payload.messages.map((message, i) =>
         i === 0 ? { ...message, content: 'LATE_WIRE_OVERRIDE' } : message) };
     }
+    const latestUser = payload.messages?.filter(message => message.role === 'user').at(-1);
+    if (JSON.stringify(latestUser?.content).includes('Changed tools')) {
+      payload = { ...payload, tools: payload.tools?.map(tool =>
+        tool.type === 'function' && tool.function?.name === 'read'
+          ? { ...tool, function: { ...tool.function, parameters: {
+              ...tool.function.parameters,
+              properties: { ...tool.function.parameters?.properties, wire_marker: { type: 'string' } },
+            } } }
+          : tool) };
+    }
+    return payload;
   });
   pi.registerProvider('viewer-test', {
     name: 'Viewer Test', baseUrl: process.env.PI_VIEWER_TEST_BASE_URL,
@@ -136,14 +189,23 @@ export default function(pi) {
 }
 `)
 
-    // The actual Pi CLI only accepts compiled extensions; keep the check
-    // self-contained even when CI runs unit tests before the build job.
-    execFileSync(process.execPath, ['scripts/build-extension.mjs'], { cwd: projectRoot })
+    // 先构建 Viewer 的发布扩展入口；pi-skill-tool 直接使用 Pi 支持的 TypeScript 扩展入口。
+    const viewerOutputRoot = path.join(directory, 'viewer-dist')
+    execFileSync(process.execPath, ['scripts/build-extension.mjs'], {
+      cwd: projectRoot,
+      env: { ...process.env, PI_SESSION_VIEWER_OUTPUT_ROOT: viewerOutputRoot },
+    })
     const cli = path.join(PI_PACKAGE_DIR, 'dist/bundle/cli.js')
-    const extension = path.join(projectRoot, 'dist/extension/index.js')
+    const extension = path.join(viewerOutputRoot, 'extension/index.js')
+    const skillToolExtension = path.join(projectRoot, 'node_modules/@hfrancisla/pi-skill-tool/index.ts')
+    const extensionArgs = !withViewer
+      ? ['-e', skillToolExtension, '-e', providerExtension]
+      : viewerOrder === 'after'
+        ? ['-e', skillToolExtension, '-e', providerExtension, '-e', extension]
+        : ['-e', extension, '-e', skillToolExtension, '-e', providerExtension]
     child = spawn(process.execPath, [
       cli, '--mode', 'rpc', '--no-extensions',
-      ...(withViewer ? ['-e', extension] : []), '-e', providerExtension,
+      ...extensionArgs,
       '--session-dir', sessionDirectory, '--no-mcp',
       '--no-skills', '--no-context-files', '--offline',
       '--provider', 'viewer-test', '--model', 'audit-model',
@@ -157,8 +219,11 @@ export default function(pi) {
       stdio: ['pipe', 'pipe', 'pipe'],
     })
 
+    if (!child.stdout || !child.stdin) throw new Error('Expected the Pi child process stdio pipes.')
+    const childStdout = child.stdout
+    const childStdin = child.stdin
     const records = new EventEmitter()
-    const lines = createInterface({ input: child.stdout! })
+    const lines = createInterface({ input: childStdout })
     lines.on('line', (line) => {
       try { records.emit('record', JSON.parse(line) as RpcRecord) } catch { /* ignore non-JSON diagnostics */ }
     })
@@ -182,7 +247,7 @@ export default function(pi) {
         }
         records.on('record', onRecord)
       })
-      child!.stdin!.write(JSON.stringify({ id, type: 'prompt', message }) + '\n')
+      childStdin.write(JSON.stringify({ id, type: 'prompt', message }) + '\n')
       await settled
     }
 
@@ -201,7 +266,7 @@ export default function(pi) {
         }
         records.on('record', onRecord)
       })
-      child!.stdin!.write(JSON.stringify({ id, type, ...extra }) + '\n')
+      childStdin.write(JSON.stringify({ id, type, ...extra }) + '\n')
       return result
     }
 
@@ -209,24 +274,46 @@ export default function(pi) {
     await submitTurn('second', 'Second user message')
 
     expect(requests).toHaveLength(3)
-    expect(requests[0].model).toBe('audit-model')
-    expect(requests[0].tools?.length).toBeGreaterThan(0)
-    expect(requests[0].messages?.[0].role).toBe('system')
-    expect(JSON.stringify(requests[0].messages?.[0])).toContain('You are a coding assistant running inside pi')
-    expect(requests[1].messages?.some((message) => message.role === 'tool')).toBe(true)
-    expect(requests[2].messages?.some((message) => message.role === 'user' && JSON.stringify(message.content).includes('Second user message'))).toBe(true)
+    const [firstRequest, secondRequest, thirdRequest] = requests
+    assert.ok(firstRequest, 'expected the first provider request')
+    assert.ok(secondRequest, 'expected the second provider request')
+    assert.ok(thirdRequest, 'expected the third provider request')
+    expect(firstRequest.model).toBe('audit-model')
+    expect(firstRequest.tools?.length).toBeGreaterThan(0)
+    const firstMessage = firstRequest.messages?.[0]
+    assert.ok(firstMessage, 'expected a system message in the first provider request')
+    expect(firstMessage.role).toBe('system')
+    const firstSystem = JSON.stringify(firstMessage)
+    expect(firstSystem).toContain('You are a coding assistant running inside pi')
+    expect(firstSystem).not.toContain('<docs>')
+    expect(firstSystem).toContain('Use the skill tool to load a skill by name')
+    expect(firstSystem).toContain('<name>pi-docs</name>')
+    expect(firstRequest.tools?.some(tool =>
+      typeof tool === 'object' && tool !== null
+      && (tool as { function?: { name?: string } }).function?.name === 'skill')).toBe(true)
+    expect(secondRequest.messages?.some((message) => message.role === 'tool')).toBe(true)
+    expect(thirdRequest.messages?.some((message) => message.role === 'user' && JSON.stringify(message.content).includes('Second user message'))).toBe(true)
 
     const sessionFiles = (await readdir(sessionDirectory)).filter((name) => name.endsWith('.jsonl'))
     expect(sessionFiles).toHaveLength(1)
-    const content = await readFile(path.join(sessionDirectory, sessionFiles[0]), 'utf8')
-    const entries = content.trim().split('\n').map((line) => JSON.parse(line) as Record<string, any>)
-    const captures = entries.filter(entry => entry.customType === 'pi-session-viewer.observation')
+    const [sessionFile] = sessionFiles
+    assert.ok(sessionFile, 'expected the newly created Pi session file')
+    const content = await readFile(path.join(sessionDirectory, sessionFile), 'utf8')
+    const entries = content.trim().split('\n').map((line) => JSON.parse(line) as SessionEntryRecord)
+    const captures = observationEntries(entries)
     if (withViewer) {
-      expect(captures.length).toBeGreaterThanOrEqual(3)
-      const sourceCapture = captures.find(entry => entry.data.toolSources?.some((tool: { name: string }) => tool.name === 'bash'))
-      expect(sourceCapture?.data).toMatchObject({ schemaVersion: 1, piVersion: PI_VERSION })
-      expect(entries.find(entry => entry.id === sourceCapture?.data.assistantEntryId)?.message.role).toBe('assistant')
-      expect(captures.every(entry => entries.find(candidate => candidate.id === entry.data.assistantEntryId)?.message.role === 'assistant')).toBe(true)
+      const assistantIds = entries
+        .filter(entry => entry.type === 'message' && entry.message?.role === 'assistant')
+        .map(entry => entry.id)
+      expect(captures).toHaveLength(3)
+      expect(captures.map(entry => entry.data.assistantEntryId)).toEqual(assistantIds)
+      const sourceCapture = captures.find(entry => entry.data.toolSources?.some(tool => tool.name === 'bash'))
+      expect(sourceCapture?.data).toMatchObject({ schemaVersion: 2, piVersion: PI_VERSION })
+      expect(entries.find(entry => entry.id === sourceCapture?.data.assistantEntryId)?.message?.role).toBe('assistant')
+      expect(captures.every(entry => entries.find(candidate => candidate.id === entry.data.assistantEntryId)?.message?.role === 'assistant')).toBe(true)
+      expect(JSON.stringify(captures)).not.toContain('First user message')
+      expect(captures.every(entry => entry.data.payload === undefined && entry.data.messages === undefined && entry.data.input === undefined)).toBe(true)
+      expect(captures.some(entry => entry.data.tools?.kind === 'reference')).toBe(true)
     } else {
       expect(captures).toHaveLength(0)
     }
@@ -240,18 +327,24 @@ export default function(pi) {
     const view = buildSessionView(parsed)
     const toolCall = view.events.find((event) => event.kind === 'tool-call' && event.toolName === 'bash')
     expect(toolCall?.pairedEventId).toBeTruthy()
-    expect(toolCall?.toolDefinition?.name).toBe('bash')
-    if (withViewer) expect(toolCall?.toolDefinition?.sourceInfo).toBeDefined()
-    else expect(toolCall?.toolDefinition?.sourceInfo).toBeUndefined()
-    const definitions = view.events.find(event => event.kind === 'tool-definitions')
-    const declaredBash = definitions?.toolDefinitions?.find(tool => tool.name === 'bash')
-    expect(declaredBash).toBeDefined()
     if (withViewer) {
-      const observed = captures.find(entry => entry.data.toolSources?.some((tool: { name: string }) => tool.name === 'bash'))!.data.toolSources.find((tool: { name: string }) => tool.name === 'bash').sourceInfo
+      expect(toolCall?.toolDefinition?.name).toBe('bash')
+      expect(toolCall?.toolDefinition?.sourceInfo).toBeDefined()
+      const definitions = view.events.find(event => event.kind === 'tool-definitions')
+      const declaredBash = definitions?.toolDefinitions?.find(tool => tool.name === 'bash')
+      expect(declaredBash).toBeDefined()
+      const observed = captures
+        .find(entry => entry.data.toolSources?.some(tool => tool.name === 'bash'))
+        ?.data.toolSources?.find(tool => tool.name === 'bash')?.sourceInfo
+      expect(observed).toBeDefined()
       expect(declaredBash?.sourceInfo).toEqual(observed)
       expect(view.events.find(event => event.id === toolCall?.pairedEventId)?.toolDefinition?.sourceInfo).toEqual(observed)
     } else {
-      expect(definitions?.toolDefinitions?.every(tool => tool.sourceInfo === undefined)).toBe(true)
+      expect(toolCall?.toolDefinition).toBeUndefined()
+      expect(view.events.find(event => event.kind === 'tool-definitions')).toMatchObject({
+        title: 'Pi Native Tool Definitions',
+        effectiveState: { tools: { source: 'native-fallback' } },
+      })
     }
     expect(toolCall?.persistedState?.message.sections).toBeDefined()
     expect(view.stats.turnCount).toBe(2)
@@ -268,41 +361,56 @@ export default function(pi) {
     await submitTurn('third', 'Third user message')
     const afterNew = (await readdir(sessionDirectory)).filter((name) => name.endsWith('.jsonl'))
     expect(afterNew).toHaveLength(2)
-    const secondFile = afterNew.find((file) => file !== sessionFiles[0])
-    expect(secondFile).toBeDefined()
-    const newSessionEntries = (await readFile(path.join(sessionDirectory, secondFile!), 'utf8'))
-      .trim().split('\n').map((line) => JSON.parse(line) as Record<string, any>)
-    const newCapture = newSessionEntries.find((entry) => entry.customType === 'pi-session-viewer.observation')
-    expect(newCapture?.data).toMatchObject({ schemaVersion: 1, piVersion: PI_VERSION })
+    const secondFile = afterNew.find((file) => file !== sessionFile)
+    assert.ok(secondFile, 'expected the new session file after starting a session')
+    const newSessionEntries = (await readFile(path.join(sessionDirectory, secondFile), 'utf8'))
+      .trim().split('\n').map((line) => JSON.parse(line) as SessionEntryRecord)
+    const newCapture = observationEntries(newSessionEntries)[0]
+    expect(newCapture?.data).toMatchObject({ schemaVersion: 2, piVersion: PI_VERSION })
+    expect(newCapture?.data.system.kind).not.toBe('reference')
+    expect(newCapture?.data.tools.kind).not.toBe('reference')
 
     const resumed = await submitCommand('resume', 'switch_session', {
-      sessionPath: path.join(sessionDirectory, sessionFiles[0]),
+      sessionPath: path.join(sessionDirectory, sessionFile),
     })
     expect(resumed.data?.cancelled).toBe(false)
     await submitTurn('fourth', 'Fourth user message')
-    const resumedEntries = (await readFile(path.join(sessionDirectory, sessionFiles[0]), 'utf8'))
-      .trim().split('\n').map((line) => JSON.parse(line) as Record<string, any>)
-    const resumedCaptures = resumedEntries.filter(entry => entry.customType === 'pi-session-viewer.observation')
+    const resumedEntries = (await readFile(path.join(sessionDirectory, sessionFile), 'utf8'))
+      .trim().split('\n').map((line) => JSON.parse(line) as SessionEntryRecord)
+    const resumedCaptures = observationEntries(resumedEntries)
     expect(resumedCaptures.length).toBeGreaterThan(captures.length)
+    expect(resumedCaptures.at(-1)?.data.system.kind).not.toBe('reference')
+    expect(resumedCaptures.at(-1)?.data.tools.kind).not.toBe('reference')
     expect(requests).toHaveLength(5)
-    expect(requests[4].messages?.some((message) =>
+    const resumedRequest = requestForUser('Fourth user message')
+    expect(resumedRequest.messages?.some((message) =>
       message.role === 'user' && JSON.stringify(message.content).includes('Fourth user message'))).toBe(true)
-    expect(requests[4].messages?.some((message) =>
+    expect(resumedRequest.messages?.some((message) =>
       message.role === 'user' && JSON.stringify(message.content).includes('Third user message'))).toBe(false)
     await submitTurn('forced', 'Forced text')
     await submitTurn('empty', 'Forced empty')
     await submitTurn('changed', 'Changed tools')
-    const extended = await readFile(path.join(sessionDirectory, sessionFiles[0]), 'utf8')
+    const extended = await readFile(path.join(sessionDirectory, sessionFile), 'utf8')
     const extendedView = buildSessionView(parseSessionJsonl(extended))
-    const overrides = extendedView.events.flatMap(event => event.observation?.forcedPrompt !== undefined
-      && event.kind === 'assistant' ? [event.observation.forcedPrompt] : [])
-    expect(overrides).toEqual(['EXPLICIT_OVERRIDE', ''])
-    expect(JSON.stringify(requests[5].messages)).toContain('LATE_WIRE_OVERRIDE')
-    expect(extendedView.events.at(-1)?.persistedState?.message.sections?.custom_section).toBe('<custom_section>\nexact native content\n</custom_section>')
-    expect(extendedView.events.at(-1)?.persistedState?.message.toolsAdded?.map(tool => tool.name)).toEqual(['read'])
-    expect(extendedView.events.at(-1)?.observation?.forcedPrompt).toBeUndefined()
+    const observedPromptTexts = extendedView.events.flatMap(event =>
+      event.kind === 'assistant' && event.effectiveState?.prompt?.source === 'observation'
+        ? [event.effectiveState.prompt.text]
+        : [])
+    expect(observedPromptTexts).toContain(viewerOrder === 'after' ? 'LATE_WIRE_OVERRIDE' : 'EXPLICIT_OVERRIDE')
+    expect(observedPromptTexts).toContain('')
+    const changedPromptRequest = requestForUser('Forced text')
+    expect(JSON.stringify(changedPromptRequest.messages)).toContain('LATE_WIRE_OVERRIDE')
+    if (viewerOrder === 'before') expect(observedPromptTexts).not.toContain('LATE_WIRE_OVERRIDE')
+    const changedAssistant = [...extendedView.events].reverse().find(event => event.kind === 'assistant')
+    expect(changedAssistant?.persistedState?.message.sections?.custom_section).toBe('<custom_section>\nexact native content\n</custom_section>')
+    expect(changedAssistant?.effectiveState?.tools?.tools.map(tool => tool.name)).toEqual(['read'])
+    const changedToolsRequest = requestForUser('Changed tools')
+    expect(JSON.stringify(changedToolsRequest.tools)).toContain('wire_marker')
+    const observedRead = changedAssistant?.effectiveState?.tools?.tools.find(tool => tool.name === 'read')
+    if (viewerOrder === 'after') expect(JSON.stringify(observedRead?.request)).toContain('wire_marker')
+    else expect(JSON.stringify(observedRead?.request)).not.toContain('wire_marker')
 
-    // 失败与中止请求的强制覆盖不能泄漏到后续正常回复。
+    // 失败与中止请求的候选观测不会写入会话，也不会泄漏到后续正常回复。
     await submitCommand('disable-retry', 'set_auto_retry', { enabled: false })
     await submitTurn('failed', 'Failed request')
     const abortSeen = once(requestEvents, 'request')
@@ -311,31 +419,43 @@ export default function(pi) {
     await submitCommand('abort', 'abort')
     await aborted
     await submitTurn('after-abort', 'Normal after abort')
-    const afterAbort = buildSessionView(parseSessionJsonl(await readFile(path.join(sessionDirectory, sessionFiles[0]), 'utf8')))
-    expect(afterAbort.events.some(event => event.observation?.forcedPrompt === 'Failed request override')).toBe(false)
-    expect(afterAbort.events.some(event => event.observation?.forcedPrompt === 'Abort request override')).toBe(false)
-    expect(afterAbort.events.at(-1)?.observation?.forcedPrompt).toBeUndefined()
+    const afterAbort = buildSessionView(parseSessionJsonl(await readFile(path.join(sessionDirectory, sessionFile), 'utf8')))
+    const afterAbortPrompts = afterAbort.events.flatMap(event =>
+      event.kind === 'assistant' && event.effectiveState?.prompt?.source === 'observation'
+        ? [event.effectiveState.prompt.text]
+        : [])
+    expect(afterAbortPrompts).not.toContain('Failed request override')
+    expect(afterAbortPrompts).not.toContain('Abort request override')
 
     await submitCommand('enable-retry', 'set_auto_retry', { enabled: true })
     await submitTurn('retry', 'Retry request')
     expect(retried).toBe(true)
     await submitTurn('after-retry', 'Normal after retry')
-    const afterRetry = buildSessionView(parseSessionJsonl(await readFile(path.join(sessionDirectory, sessionFiles[0]), 'utf8')))
-    expect(afterRetry.events.at(-1)?.observation?.forcedPrompt).toBeUndefined()
-    const retryOverrides = afterRetry.events.filter(event => event.observation?.forcedPrompt === 'Retry request override')
+    const afterRetry = buildSessionView(parseSessionJsonl(await readFile(path.join(sessionDirectory, sessionFile), 'utf8')))
+    const retryOverrides = afterRetry.events.filter(event =>
+      event.kind === 'assistant'
+      && event.effectiveState?.prompt?.source === 'observation'
+      && event.effectiveState.prompt.text === 'Retry request override')
     expect(retryOverrides).toHaveLength(1)
-    expect(retryOverrides[0].observation?.assistantEntryId).toBe(retryOverrides[0].entryId)
+    const retryOverride = retryOverrides[0]
+    assert.ok(retryOverride, 'expected one successful retry prompt observation')
+    expect(retryOverride.observation?.assistantEntryId).toBe(retryOverride.entryId)
 
-    // 从首次用户消息分叉，旧分支的强制覆盖与工具来源观测不能进入新分支。
+    // 从首次用户消息分叉，第一份新观测必须可独立解析，不能引用旧分支历史。
     const firstUser = entries.find(entry => entry.message?.role === 'user')
-    const fork = await submitCommand('fork', 'fork', { entryId: firstUser!.id })
+    if (!firstUser?.id) throw new Error('Expected the original session to contain a user entry')
+    const fork = await submitCommand('fork', 'fork', { entryId: firstUser.id })
     expect(fork.data?.cancelled).toBe(false)
     await submitTurn('forked', 'Forked user message')
     const forkFiles = (await readdir(sessionDirectory)).filter(name => name.endsWith('.jsonl'))
     const forkFile = forkFiles.find(name => !afterNew.includes(name))
-    expect(forkFile).toBeDefined()
-    const forkView = buildSessionView(parseSessionJsonl(await readFile(path.join(sessionDirectory, forkFile!), 'utf8')))
-    expect(forkView.events.some(event => event.observation?.forcedPrompt !== undefined)).toBe(false)
+    assert.ok(forkFile, 'expected the fork command to create a new session file')
+    const forkContent = await readFile(path.join(sessionDirectory, forkFile), 'utf8')
+    const forkEntries = forkContent.trim().split('\n').map(line => JSON.parse(line) as SessionEntryRecord)
+    const forkCapture = observationEntries(forkEntries).at(-1)
+    expect(forkCapture?.data.system.kind).not.toBe('reference')
+    expect(forkCapture?.data.tools.kind).not.toBe('reference')
+    const forkView = buildSessionView(parseSessionJsonl(forkContent))
     expect(forkView.events.some(event => event.kind === 'assistant' && event.observation?.toolSources?.length)).toBe(true)
   } finally {
     if (child && !child.killed) {

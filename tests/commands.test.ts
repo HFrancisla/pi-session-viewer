@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict'
 import { describe, expect, it } from 'vitest'
 import { registerSessionViewerCommand } from '../src/extension/commands'
 import { createServerController } from '../src/extension/server-controller'
@@ -28,7 +29,11 @@ function commandContext(
         fg: (color: string, text: string) => `<${color}>${text}</${color}>`,
       },
       setWidget: (key: string, content: string[] | undefined, options?: { placement?: string }) => {
-        widgets.push({ key, content, placement: options?.placement })
+        widgets.push({
+          key,
+          content,
+          ...(options?.placement !== undefined ? { placement: options.placement } : {}),
+        })
       },
     },
   }
@@ -48,20 +53,17 @@ describe('/session-viewer command', () => {
   it('starts on the runtime session root and shows a fixed coloured address above the editor', async () => {
     const notifications: string[] = []
     const widgets: WidgetUpdate[] = []
-    const cwd = '/home/hzf/workspace/projects-dev/pi-extensions-mine/pi-session-viewer'
+    const cwd = '/workspace/pi-session-viewer'
     const token = 'a'.repeat(43)
     let serverCwd: string | undefined
     let serverRoot: string | undefined
     const controller = createServerController({
-      sessionRoot: '/tmp/pi-sessions',
       webRoot: '/tmp/pi-web',
       createToken: () => token,
       startServer: async (options) => {
         serverCwd = options.currentCwd
         serverRoot = options.sessionRoot
         return {
-          host: '127.0.0.1',
-          port: 43210,
           token,
           url: 'http://127.0.0.1:43210',
           close: async () => {},
@@ -75,26 +77,26 @@ describe('/session-viewer command', () => {
     expect(serverRoot).toBe('/runtime/pi-sessions')
     expect(notifications).toEqual([])
     expect(widgets).toHaveLength(1)
-    expect(widgets[0]).toMatchObject({ key: 'session-viewer', placement: 'aboveEditor' })
-    expect(widgets[0].content?.[0]).toContain('<accent>◆ Session Viewer</accent>')
-    expect(widgets[0].content?.[0]).toContain(`<warning>http://127.0.0.1:43210/#token=${token}</warning>`)
-    expect(widgets[0].content?.[0]).toContain('/session-viewer hide')
+    const widget = widgets[0]
+    assert.ok(widget, 'expected the session-viewer status widget')
+    const widgetContent = widget.content?.[0]
+    assert.ok(widgetContent, 'expected status text in the widget')
+    expect(widget).toMatchObject({ key: 'session-viewer', placement: 'aboveEditor' })
+    expect(widgetContent).toContain('<accent>◆ Session Viewer</accent>')
+    expect(widgetContent).toContain(`<warning>http://127.0.0.1:43210/#token=${token}</warning>`)
+    expect(widgetContent).toContain('/session-viewer hide')
   })
 
   it('defaults to on when called without arguments', async () => {
     const notifications: string[] = []
     const widgets: WidgetUpdate[] = []
     const panel: SessionViewerPanel = {
-      host: '127.0.0.1',
-      port: 43210,
-      token: 'token',
       url: 'http://127.0.0.1:43210/#token=token',
     }
     let starts = 0
     const controller: ServerController = {
       start: async () => { starts += 1; return panel },
       stop: async () => {},
-      getState: () => 'running',
       getPanel: () => panel,
     }
     const command = register(controller)
@@ -111,9 +113,6 @@ describe('/session-viewer command', () => {
     const notifications: string[] = []
     const widgets: WidgetUpdate[] = []
     const panel: SessionViewerPanel = {
-      host: '127.0.0.1',
-      port: 43210,
-      token: 'token',
       url: 'http://127.0.0.1:43210/#token=token',
     }
     let running = false
@@ -122,7 +121,6 @@ describe('/session-viewer command', () => {
     const controller: ServerController = {
       start: async () => { starts += 1; running = true; return panel },
       stop: async () => { stops += 1; running = false },
-      getState: () => running ? 'running' : 'stopped',
       getPanel: () => running ? panel : undefined,
     }
     const command = register(controller)
@@ -134,8 +132,13 @@ describe('/session-viewer command', () => {
 
     expect(starts).toBe(1)
     expect(stops).toBe(0)
-    expect(widgets[1]).toEqual({ key: 'session-viewer', content: undefined, placement: undefined })
-    expect(widgets[2].content?.[0]).toContain(panel.url)
+    const [hiddenWidget, restoredWidget] = widgets.slice(1)
+    assert.ok(hiddenWidget, 'expected the hidden widget update')
+    assert.ok(restoredWidget, 'expected the restored widget update')
+    const restoredContent = restoredWidget.content?.[0]
+    assert.ok(restoredContent, 'expected the restored widget address')
+    expect(hiddenWidget).toEqual({ key: 'session-viewer', content: undefined })
+    expect(restoredContent).toContain(panel.url)
     expect(notifications).toEqual([])
 
     await command.handler('off', context)
@@ -145,6 +148,32 @@ describe('/session-viewer command', () => {
     expect(notifications).toEqual([])
   })
 
+  it('uses the host widget API without intercepting other extensions', async () => {
+    const notifications: string[] = []
+    const widgets: WidgetUpdate[] = []
+    const panel: SessionViewerPanel = {
+      url: 'http://127.0.0.1:43210/#token=token',
+    }
+    const controller: ServerController = {
+      start: async () => panel,
+      stop: async () => {},
+      getPanel: () => panel,
+    }
+    const context = commandContext(notifications, widgets) as {
+      ui: {
+        setWidget: (key: string, content: string[] | undefined, options?: { placement?: string }) => void
+      }
+    }
+    const command = register(controller)
+    const originalSetWidget = context.ui.setWidget
+
+    await command.handler('on', context)
+    expect(context.ui.setWidget).toBe(originalSetWidget)
+
+    context.ui.setWidget('subagent-async', ['async subagent'], { placement: 'aboveEditor' })
+    expect(widgets.map(({ key }) => key)).toEqual(['session-viewer', 'subagent-async'])
+  })
+
   it('does not start the server when show is requested while stopped', async () => {
     const notifications: string[] = []
     const widgets: WidgetUpdate[] = []
@@ -152,7 +181,6 @@ describe('/session-viewer command', () => {
     const controller: ServerController = {
       start: async () => { starts += 1; throw new Error('unexpected start') },
       stop: async () => {},
-      getState: () => 'stopped',
       getPanel: () => undefined,
     }
 
@@ -171,7 +199,6 @@ describe('/session-viewer command', () => {
     const controller: ServerController = {
       start: async () => { starts += 1; throw new Error('not used') },
       stop: async () => { stops += 1 },
-      getState: () => 'stopped',
       getPanel: () => undefined,
     }
 

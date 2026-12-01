@@ -1,4 +1,12 @@
 import { rm } from 'node:fs/promises'
 import path from 'node:path'
+import { withProjectArtifactLock } from './project-artifact-lock.mjs'
 
-await rm(path.resolve(process.cwd(), 'dist'), { recursive: true, force: true })
+const projectRoot = process.cwd()
+await withProjectArtifactLock(projectRoot, async () => {
+  await Promise.all(
+    ['.tmp', 'test-results', 'playwright-report'].map((directory) =>
+      rm(path.resolve(projectRoot, directory), { recursive: true, force: true }),
+    ),
+  )
+})

@@ -1,26 +1,21 @@
-import packageManifest from '../../package.json'
+import { version as packageVersion } from '../../package.json'
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent'
 import { fileURLToPath } from 'node:url'
 import { registerSessionViewerCommand } from './commands'
 import registerObservation from './observation'
 import { openDefaultBrowser } from './open-browser'
 import { createServerController, type ServerController } from './server-controller'
-import { configuredSessionRoot } from '../server/session-discovery'
 
 export interface ExtensionDependencies {
   controller?: ServerController
-  sessionRoot?: string
   webRoot?: string
   openBrowser?: (url: string) => Promise<void> | void
 }
-
-const packageVersion = typeof packageManifest.version === 'string' ? packageManifest.version : 'unknown'
 
 export function registerExtension(pi: ExtensionAPI, dependencies: ExtensionDependencies = {}): void {
   registerObservation(pi)
 
   const controller = dependencies.controller ?? createServerController({
-    sessionRoot: dependencies.sessionRoot ?? configuredSessionRoot(),
     webRoot: dependencies.webRoot ?? fileURLToPath(new URL('../web/', import.meta.url)),
     version: packageVersion,
     openBrowser: dependencies.openBrowser ?? openDefaultBrowser,

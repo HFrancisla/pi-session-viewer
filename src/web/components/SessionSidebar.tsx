@@ -1,6 +1,6 @@
 import { ChevronDown, FileJson2, FolderOpen, LoaderCircle, MessageSquareText } from 'lucide-react'
-import { forwardRef, useMemo } from 'react'
-import { Virtuoso, type Components, type ScrollerProps } from 'react-virtuoso'
+import { forwardRef, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Virtuoso, type Components, type ListRange, type ScrollerProps, type VirtuosoHandle } from 'react-virtuoso'
 import type { ProjectSummary, SessionListItem } from '../../core/types'
 import { normalizePath } from '../../core/path'
 import { formatDateTime } from '../../core/format'
@@ -10,17 +10,27 @@ import { TabList } from './TabList'
 
 interface SessionListContext {
   label: string
+  activeDescendant: string | undefined
+  onBlur: () => void
+  onFocus: () => void
+  onKeyDown: (event: React.KeyboardEvent<HTMLElement>) => void
 }
 
-const SessionListScroller: Components<SessionListItem, SessionListContext>['Scroller'] = forwardRef<
+const SessionListScroller: NonNullable<Components<SessionListItem, SessionListContext>['Scroller']> = forwardRef<
   HTMLDivElement,
   ScrollerProps & { context: SessionListContext }
 >(({ context, ...props }, ref) => (
-  <nav
+  <div
     {...props}
-    ref={ref as React.Ref<HTMLElement>}
+    ref={ref}
     className="session-list"
+    role="listbox"
     aria-label={context.label}
+    aria-activedescendant={context.activeDescendant}
+    tabIndex={0}
+    onBlur={context.onBlur}
+    onFocus={context.onFocus}
+    onKeyDown={context.onKeyDown}
   />
 ))
 
@@ -55,7 +65,11 @@ export function SessionSidebar({
   onSelect,
   onImport,
 }: SessionSidebarProps) {
-  const { t, localizeTitle } = useI18n()
+  const { t } = useI18n()
+  const listRef = useRef<VirtuosoHandle>(null)
+  const [activeToken, setActiveToken] = useState<string | null>(null)
+  const [listFocused, setListFocused] = useState(false)
+  const [visibleRange, setVisibleRange] = useState<ListRange | null>(null)
 
   const effectiveCurrentCwd = useMemo(() => {
     if (currentCwd) return currentCwd
@@ -80,6 +94,88 @@ export function SessionSidebar({
     }
     return sessions
   }, [sessions, scopeMode, effectiveCurrentCwd, selectedProjectCwd])
+  const activeIndex = useMemo(
+    () => activeToken ? filteredSessions.findIndex((session) => session.token === activeToken) : -1,
+    [activeToken, filteredSessions],
+  )
+
+  useEffect(() => {
+    if (activeToken && activeIndex < 0) setActiveToken(null)
+  }, [activeIndex, activeToken])
+
+  const preferredVisibleIndex = useCallback(() => {
+    if (filteredSessions.length === 0) return -1
+    if (visibleRange) {
+      if (activeIndex >= visibleRange.startIndex && activeIndex <= visibleRange.endIndex) return activeIndex
+      const selectedIndex = selectedToken
+        ? filteredSessions.findIndex((session) => session.token === selectedToken)
+        : -1
+      if (selectedIndex >= visibleRange.startIndex && selectedIndex <= visibleRange.endIndex) return selectedIndex
+      return Math.min(filteredSessions.length - 1, visibleRange.startIndex)
+    }
+    const selectedIndex = selectedToken
+      ? filteredSessions.findIndex((session) => session.token === selectedToken)
+      : -1
+    return selectedIndex >= 0 ? selectedIndex : 0
+  }, [activeIndex, filteredSessions, selectedToken, visibleRange])
+
+  const activateIndex = useCallback((index: number) => {
+    const bounded = Math.max(0, Math.min(filteredSessions.length - 1, index))
+    const session = filteredSessions[bounded]
+    if (!session) return
+    setActiveToken(session.token)
+    listRef.current?.scrollIntoView({ index: bounded, behavior: 'auto' })
+  }, [filteredSessions])
+
+  const onListFocus = useCallback(() => {
+    setListFocused(true)
+    const preferred = preferredVisibleIndex()
+    if (preferred >= 0 && preferred !== activeIndex) activateIndex(preferred)
+  }, [activateIndex, activeIndex, preferredVisibleIndex])
+
+  useEffect(() => {
+    if (!listFocused || filteredSessions.length === 0 || !visibleRange) return
+    if (activeIndex >= 0) return
+    const preferred = preferredVisibleIndex()
+    if (preferred >= 0) activateIndex(preferred)
+  }, [activateIndex, activeIndex, filteredSessions.length, listFocused, preferredVisibleIndex, visibleRange])
+
+  const onListKeyDown = useCallback((event: React.KeyboardEvent<HTMLElement>) => {
+    if (filteredSessions.length === 0) return
+    const selectedIndex = selectedToken
+      ? filteredSessions.findIndex((session) => session.token === selectedToken)
+      : -1
+    const activeIsVisible = activeIndex >= 0 && visibleRange
+      && activeIndex >= visibleRange.startIndex && activeIndex <= visibleRange.endIndex
+    const current = activeIsVisible
+      ? activeIndex
+      : visibleRange?.startIndex ?? (activeIndex >= 0 ? activeIndex : Math.max(0, selectedIndex))
+    let next: number | null = null
+    if (event.key === 'ArrowDown') next = Math.min(filteredSessions.length - 1, current + 1)
+    else if (event.key === 'ArrowUp') next = Math.max(0, current - 1)
+    else if (event.key === 'Home') next = 0
+    else if (event.key === 'End') next = filteredSessions.length - 1
+    if (next !== null) {
+      event.preventDefault()
+      activateIndex(next)
+      return
+    }
+    if (event.key === 'Enter' || event.key === ' ') {
+      const session = filteredSessions[current]
+      if (!session) return
+      event.preventDefault()
+      onSelect(session)
+    }
+  }, [activateIndex, activeIndex, filteredSessions, onSelect, selectedToken, visibleRange])
+
+  const onListRangeChanged = useCallback((range: ListRange) => {
+    setVisibleRange(range)
+  }, [])
+
+  const activeDescendant = listFocused && activeIndex >= 0 && visibleRange
+    && activeIndex >= visibleRange.startIndex && activeIndex <= visibleRange.endIndex
+    ? `session-option-${activeIndex}`
+    : undefined
 
   return (
     <aside className="session-sidebar" aria-label={t.sidebar.heading}>
@@ -89,7 +185,7 @@ export function SessionSidebar({
         subtitle={loading
           ? t.sidebar.scanning
           : scopeMode === 'current'
-            ? t.sidebar.recordsCountCurrent(filteredSessions.length, sessions.length)
+            ? t.sidebar.recordsCountCurrent(filteredSessions.length)
             : t.sidebar.recordsCountAll(filteredSessions.length)}
         action={loading ? <LoaderCircle className="spin" size={18} aria-label={t.common.loading} /> : undefined}
       />
@@ -118,7 +214,7 @@ export function SessionSidebar({
             <option value="" title={t.sidebar.allProjectsOptionTooltip}>{t.sidebar.allProjectsOption(sessions.length)}</option>
             {projects.map((p) => (
               <option key={p.cwd} value={p.cwd} title={t.sidebar.projectOptionTooltip(p.cwd)}>
-                {localizeTitle(p.name)} ({p.count})
+                {p.name} ({p.count})
               </option>
             ))}
           </select>
@@ -141,19 +237,33 @@ export function SessionSidebar({
       >
         {(loading || filteredSessions.length > 0) && (
           <Virtuoso
+            ref={listRef}
             style={{ height: '100%' }}
             data={filteredSessions}
-            context={{ label: t.sidebar.heading }}
+            context={{
+              label: t.sidebar.heading,
+              activeDescendant,
+              onBlur: () => setListFocused(false),
+              onFocus: onListFocus,
+              onKeyDown: onListKeyDown,
+            }}
             components={{ Scroller: SessionListScroller }}
             computeItemKey={(_, session) => session.token}
             defaultItemHeight={64}
             overscan={160}
-            itemContent={(_, session) => (
-              <button
-                className={`session-item${selectedToken === session.token ? ' is-selected' : ''}`}
-                type="button"
-                onClick={() => onSelect(session)}
-                aria-current={selectedToken === session.token ? 'page' : undefined}
+            rangeChanged={onListRangeChanged}
+            itemContent={(index, session) => (
+              <div
+                id={`session-option-${index}`}
+                className={`session-item${selectedToken === session.token ? ' is-selected' : ''}${listFocused && activeToken === session.token ? ' is-keyboard-active' : ''}`}
+                role="option"
+                aria-selected={selectedToken === session.token}
+                aria-posinset={index + 1}
+                aria-setsize={filteredSessions.length}
+                onClick={() => {
+                  setActiveToken(session.token)
+                  onSelect(session)
+                }}
                 title={session.cwd || undefined}
               >
                 <MessageSquareText size={16} aria-hidden="true" />
@@ -161,10 +271,10 @@ export function SessionSidebar({
                   <strong>{session.title}</strong>
                   <span>
                     {formatDateTime(session.timestamp ?? session.modifiedAt)}
-                    {scopeMode === 'all' && session.projectName ? ` · ${localizeTitle(session.projectName)}` : ''}
+                    {scopeMode === 'all' && session.projectName ? ` · ${session.projectName}` : ''}
                   </span>
                 </span>
-              </button>
+              </div>
             )}
           />
         )}

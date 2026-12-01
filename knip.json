@@ -1,0 +1,18 @@
+{
+  "entry": [
+    "src/extension/index.ts",
+    "src/server/standalone.ts",
+    "scripts/*.{mjs,ts}",
+    "tests/**/*.ts"
+  ],
+  "project": [
+    "src/**/*.{ts,tsx}",
+    "scripts/*.{mjs,ts}",
+    "tests/**/*.ts"
+  ],
+  "ignoreDependencies": [
+    "@fontsource/ibm-plex-mono",
+    "@fontsource/ibm-plex-sans",
+    "@hfrancisla/pi-skill-tool"
+  ]
+}

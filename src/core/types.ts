@@ -1,6 +1,7 @@
 import type { SystemMessage, Usage } from '@earendil-works/pi-ai'
 // Shared domain types for the parser, server, and web application.
 export type RawObject = Record<string, unknown>
+export const SUPPORTED_SESSION_VERSION = 3 as const
 
 export interface ParseWarning {
   code:
@@ -17,10 +18,10 @@ export interface ParseWarning {
 
 export interface SessionHeader extends RawObject {
   type: 'session'
-  version?: number
-  id?: string
-  timestamp?: string
-  cwd?: string
+  version: typeof SUPPORTED_SESSION_VERSION
+  id: string
+  timestamp: string
+  cwd: string
   parentSession?: string
 }
 
@@ -28,7 +29,7 @@ export interface ParsedEntry {
   id: string
   parentId: string | null
   type: string
-  timestamp?: string
+  timestamp: string
   line: number
   raw: RawObject
 }
@@ -36,7 +37,8 @@ export interface ParsedEntry {
 export interface BranchOption {
   leafId: string
   label: string
-  timestamp?: string
+  labelSource: 'generated' | 'recorded'
+  timestamp: string
   isCurrent: boolean
 }
 
@@ -48,7 +50,6 @@ export interface ToolSourceInfo {
   scope?: string
   origin?: string
   baseDir?: string
-  [key: string]: unknown
 }
 
 export interface ToolDeclarationWithSource {
@@ -56,17 +57,76 @@ export interface ToolDeclarationWithSource {
   description?: string
   parameters?: unknown
   constrainedSampling?: unknown
+  /** 实际请求中观测到的 Provider 级工具声明。 */
+  request?: RawObject
   sourceInfo?: ToolSourceInfo
-  [key: string]: unknown
 }
 
+export interface ObservedSystemInstruction {
+  role: 'system' | 'developer'
+  text: string
+}
+
+export interface ObservedToolDeclaration {
+  name: string
+  description?: string
+  parameters?: unknown
+  request: RawObject
+}
+
+export type ObservationField<T> =
+  | { kind: 'native' }
+  | { kind: 'value'; value: T }
+  | { kind: 'reference'; entryId: string }
+  | { kind: 'unknown' }
+
 export interface SupplementalObservation {
-  schemaVersion: 1
-  piVersion: string
+  schemaVersion: 2
+  piVersion?: string
   anchorEntryId: string
   assistantEntryId: string
-  forcedPrompt?: string
+  system: ObservationField<ObservedSystemInstruction[]>
+  tools: ObservationField<ObservedToolDeclaration[]>
   toolSources?: Array<{ name: string; sourceInfo: ToolSourceInfo | null }>
+}
+
+export type EffectiveStateSource = 'observation' | 'native-observation' | 'native-fallback'
+
+export type PromptCompositionPart =
+  | {
+      kind: 'section'
+      name: string
+      content: string
+      text: string
+      role: ObservedSystemInstruction['role']
+      instructionIndex: number
+    }
+  | {
+      kind: 'instruction'
+      text: string
+      role: ObservedSystemInstruction['role']
+      instructionIndex: number
+    }
+
+export interface EffectivePromptSnapshot {
+  text: string
+  instructions: ObservedSystemInstruction[]
+  composition: PromptCompositionPart[]
+  source: EffectiveStateSource
+  evidenceEntryId?: string
+}
+
+export interface EffectiveToolSnapshot {
+  tools: ToolDeclarationWithSource[]
+  source: EffectiveStateSource
+  evidenceEntryId?: string
+}
+
+export interface EffectiveDisplayState {
+  prompt?: EffectivePromptSnapshot
+  tools?: EffectiveToolSnapshot
+  previousPrompt?: EffectivePromptSnapshot
+  previousTools?: EffectiveToolSnapshot
 }
 
 export interface PersistedSystemState {
@@ -85,7 +145,7 @@ export interface SubagentReference {
 }
 
 /**
- * Why an entry contributes nothing to the model's context.
+ * Why an entry contributes nothing to Pi's persisted model-context projection.
  *
  * - `omitted`: a `context_edit` removed it from the context (the raw history keeps
  *   it, which is exactly why the viewer has to say so).
@@ -100,20 +160,19 @@ export interface ContextExclusion {
   editId?: string
 }
 
-/** The link between a `context_edit` entry and the entries it keeps out of context. */
+/** The link between a `context_edit` entry and its single target entry. */
 interface ContextEditLink {
   /** Entry this edit points at. */
   targetEntryId: string
   /** False when the target is not part of the shown branch. */
   targetOnBranch: boolean
-  /** Entries (the target included) this edit removes from the model's context. */
-  affectedEntryIds: string[]
 }
 
 /**
- * What the model actually received on one branch, as computed by Pi's own
- * `buildSessionProjection`. Absent (not empty) when Pi is unavailable, so the UI
- * can tell "nothing was excluded" apart from "we could not look".
+ * Pi's persisted model-context projection for one branch, as computed by
+ * `buildSessionProjection`. This is not the final Provider request. Absent (not
+ * empty) when Pi is unavailable, so the UI can tell "nothing was excluded"
+ * apart from "we could not look".
  */
 export interface ContextProjection {
   leafId: string | null
@@ -121,7 +180,7 @@ export interface ContextProjection {
   messageCount: number
   /** Number of projected entries on this branch. */
   contextEntryCount: number
-  /** Context-producing entry ids that reach the model with no message. */
+  /** Context-producing raw entry ids that contribute no projected message. */
   excluded: Record<string, ContextExclusion>
   /** Pi version that produced the projection. */
   piVersion?: string
@@ -143,9 +202,9 @@ export interface TimelineEvent {
   toolName?: string
   persistedState?: PersistedSystemState
   observation?: SupplementalObservation
+  effectiveState?: EffectiveDisplayState
   toolSources?: ReadonlyMap<string, ToolSourceInfo>
   toolDefinitions?: ToolDeclarationWithSource[]
-  toolDefinitionsEntryId?: string
   toolDefinition?: ToolDeclarationWithSource
   isError?: boolean
   pairedEventId?: string
@@ -155,7 +214,7 @@ export interface TimelineEvent {
   subagents?: SubagentReference[]
   /** Set when this entry is not part of the model's context on the shown branch. */
   contextExclusion?: ContextExclusion
-  /** Set on `context_edit` entries: which entry they affect, and what else they removed. */
+  /** Set on `context_edit` entries: the single entry targeted by the edit. */
   contextEdit?: ContextEditLink
   raw: unknown
 }
@@ -210,6 +269,7 @@ export interface SessionListItem {
   projectName?: string
   timestamp?: string
   modifiedAt: string
+  fileVersion: string
   relativePath: string
   parentSession?: string
 }
@@ -227,6 +287,7 @@ export interface SessionFileResponse {
   token: string
   relativePath: string
   modifiedAt: string
+  fileVersion: string
   content: string
   /**
    * Per-branch context projections keyed by leaf id. Omitted when Pi's projection

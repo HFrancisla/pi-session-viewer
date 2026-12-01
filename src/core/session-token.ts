@@ -5,24 +5,32 @@ export function encodeSessionToken(relativePath: string): string {
   }
   const bytes = new TextEncoder().encode(relativePath)
   let binary = ''
-  for (let i = 0; i < bytes.length; i += 1) {
-    binary += String.fromCharCode(bytes[i])
-  }
+  for (const byte of bytes) binary += String.fromCharCode(byte)
   return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
 }
 
 export function decodeSessionToken(token: string): string {
+  if (!token || !/^[A-Za-z0-9_-]+$/.test(token) || token.length % 4 === 1) {
+    throw new Error('Invalid session token.')
+  }
+  let decoded: string
   if (typeof Buffer !== 'undefined') {
-    return Buffer.from(token, 'base64url').toString('utf8')
+    decoded = Buffer.from(token, 'base64url').toString('utf8')
+  } else {
+    let base64 = token.replace(/-/g, '+').replace(/_/g, '/')
+    while (base64.length % 4) {
+      base64 += '='
+    }
+    const binary = atob(base64)
+    const bytes = new Uint8Array(binary.length)
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i)
+    }
+    decoded = new TextDecoder().decode(bytes)
   }
-  let base64 = token.replace(/-/g, '+').replace(/_/g, '/')
-  while (base64.length % 4) {
-    base64 += '='
+
+  if (encodeSessionToken(decoded) !== token) {
+    throw new Error('Invalid session token.')
   }
-  const binary = atob(base64)
-  const bytes = new Uint8Array(binary.length)
-  for (let i = 0; i < binary.length; i += 1) {
-    bytes[i] = binary.charCodeAt(i)
-  }
-  return new TextDecoder().decode(bytes)
+  return decoded
 }

@@ -1,6 +1,9 @@
-import { expect, test } from '@playwright/test'
+import { mkdir, rm, writeFile } from 'node:fs/promises'
+import path from 'node:path'
 import { decodeSessionToken, encodeSessionToken } from '../src/core/session-token'
 import { subagentTargetCandidates } from '../src/core/subagent-detector'
+import assert from 'node:assert/strict'
+import { expect, test } from './helpers/playwright'
 
 test('requires an instance token before requesting session data', async ({ page }) => {
   const apiRequests: string[] = []
@@ -15,7 +18,7 @@ test('requires an instance token before requesting session data', async ({ page 
 })
 
 test('keeps the path-copy button in place while sessions load', async ({ page }) => {
-  let resumeSessions!: () => void
+  let resumeSessions: (() => void) | undefined
   const sessionsGate = new Promise<void>((resolve) => { resumeSessions = resolve })
   await page.route('**/api/sessions', async (route) => {
     await sessionsGate
@@ -27,6 +30,7 @@ test('keeps the path-copy button in place while sessions load', async ({ page })
   await expect(copyButton).toBeVisible()
   await expect(copyButton).toBeDisabled()
 
+  assert.ok(resumeSessions, 'expected the sessions gate resolver to be initialized')
   resumeSessions()
   await expect(copyButton).toBeEnabled()
 })
@@ -94,8 +98,62 @@ test('opens a single subagent directly without showing a chooser', async ({ page
   const childContent = content([
     { type: 'session', version: 3, id: 'single-child', timestamp: modifiedAt, cwd },
     {
-      type: 'message', id: 'child-user', parentId: null, timestamp: modifiedAt,
+      type: 'message', id: 'child-system', parentId: null, timestamp: modifiedAt,
+      message: {
+        role: 'system', timestamp: Date.parse(modifiedAt), content: 'NATIVE_CHILD_SYSTEM',
+        toolsAdded: [{
+          name: 'read', description: 'native read',
+          parameters: { type: 'object', properties: { path: { type: 'string' } } },
+        }],
+      },
+    },
+    {
+      type: 'message', id: 'child-user', parentId: 'child-system', timestamp: modifiedAt,
       message: { role: 'user', timestamp: Date.parse(modifiedAt), content: 'Single child session content' },
+    },
+    {
+      type: 'message', id: 'child-assistant', parentId: 'child-user', timestamp: modifiedAt,
+      message: {
+        role: 'assistant', timestamp: Date.parse(modifiedAt), stopReason: 'stop',
+        content: [{ type: 'text', text: 'Child complete' }],
+      },
+    },
+    {
+      type: 'custom', customType: 'pi-session-viewer.observation', id: 'child-observation',
+      parentId: 'child-assistant', timestamp: modifiedAt,
+      data: {
+        schemaVersion: 2,
+        anchorEntryId: 'child-user',
+        assistantEntryId: 'child-assistant',
+        system: { kind: 'value', value: [{ role: 'system', text: 'CHILD_PROVIDER_SYSTEM_OVERRIDE' }] },
+        tools: {
+          kind: 'value',
+          value: [{
+            name: 'read', description: 'observed read',
+            parameters: {
+              type: 'object',
+              properties: {
+                path: { type: 'string' },
+                provider_marker: { type: 'string' },
+              },
+            },
+            request: {
+              type: 'function',
+              function: {
+                name: 'read',
+                description: 'observed read',
+                parameters: {
+                  type: 'object',
+                  properties: {
+                    path: { type: 'string' },
+                    provider_marker: { type: 'string' },
+                  },
+                },
+              },
+            },
+          }],
+        },
+      },
     },
   ])
 
@@ -107,7 +165,7 @@ test('opens a single subagent directly without showing a chooser', async ({ page
         projects: [{ cwd, name: 'demo', count: 1, latestModifiedAt: modifiedAt }],
         sessions: [{
           token: parentToken, id: 'single-parent', title: 'Single subagent parent', cwd,
-          timestamp: modifiedAt, modifiedAt, relativePath: parentPath,
+          timestamp: modifiedAt, modifiedAt, fileVersion: parentToken, relativePath: parentPath,
         }],
         warnings: [],
       },
@@ -117,9 +175,9 @@ test('opens a single subagent directly without showing a chooser', async ({ page
     const token = decodeURIComponent(new URL(route.request().url()).pathname.split('/').at(-1) ?? '')
     const relativePath = decodeSessionToken(token)
     if (relativePath === parentPath) {
-      await route.fulfill({ json: { token, relativePath, modifiedAt, content: parentContent } })
+      await route.fulfill({ json: { token, relativePath, modifiedAt, fileVersion: token, content: parentContent } })
     } else if (relativePath === childPath) {
-      await route.fulfill({ json: { token, relativePath, modifiedAt, content: childContent } })
+      await route.fulfill({ json: { token, relativePath, modifiedAt, fileVersion: token, content: childContent } })
     } else {
       await route.fulfill({ status: 404, json: { error: 'not found' } })
     }
@@ -131,7 +189,7 @@ test('opens a single subagent directly without showing a chooser', async ({ page
       return
     }
     await route.fulfill({
-      json: { token: encodeSessionToken(childPath), relativePath: childPath, modifiedAt, content: childContent },
+      json: { token: encodeSessionToken(childPath), relativePath: childPath, modifiedAt, fileVersion: encodeSessionToken(childPath), content: childContent },
     })
   })
 
@@ -146,6 +204,88 @@ test('opens a single subagent directly without showing a chooser', async ({ page
   await opener.click()
   await expect(page.locator('.event-subagent-options')).toHaveCount(0)
   await expect(page.locator('.header-session strong')).toHaveText('Single child session content')
+  await expect(page.locator('.event-row').filter({ hasText: 'System Prompt' }))
+    .toContainText('CHILD_PROVIDER_SYSTEM_OVERRIDE')
+  const toolDefinitions = page.locator('.event-row').filter({ hasText: 'Tool Definitions' })
+  await expect(toolDefinitions).toContainText('Mounted 1 API tools')
+  await toolDefinitions.click()
+  await page.getByRole('tab', { name: 'Raw' }).click()
+  await expect(page.locator('#inspector-tabpanel')).toContainText('provider_marker')
+  await expect(page.locator('#inspector-tabpanel')).not.toContainText('NATIVE_CHILD_SYSTEM')
+})
+
+test('opens an async subagent when the server root is already the project session directory', async ({ page }) => {
+  const sessionRoot = path.resolve('tests/fixtures/sessions')
+  const parentRelative = 'demo/project-root-parent.jsonl'
+  const parentFile = path.join(sessionRoot, parentRelative)
+  const parentStem = 'demo/project-root-parent'
+  const runId = '11111111-2222-4333-8444-555555555555'
+  const childRelative = `${parentStem}/${runId}/run-0/session.jsonl`
+  const childFile = path.join(sessionRoot, childRelative)
+  const fakeAbsoluteChild = `/fake/.pi/agent/sessions/sessions/${childRelative}`
+  const modifiedAt = '2026-01-02T10:00:00.000Z'
+  const content = (entries: unknown[]) => entries.map((entry) => JSON.stringify(entry)).join('\n')
+  const parentContent = content([
+    { type: 'session', version: 3, id: 'project-root-parent', timestamp: modifiedAt, cwd: '/work/demo' },
+    {
+      type: 'message', id: 'root-user', parentId: null, timestamp: modifiedAt,
+      message: { role: 'user', timestamp: Date.parse(modifiedAt), content: 'Project-root navigation' },
+    },
+    {
+      type: 'message', id: 'root-assistant', parentId: 'root-user', timestamp: modifiedAt,
+      message: {
+        role: 'assistant', timestamp: Date.parse(modifiedAt),
+        content: [{ type: 'toolCall', id: 'root-call', name: 'subagent', arguments: { agent: 'delegate', task: 'Send a greeting' } }],
+      },
+    },
+    {
+      type: 'message', id: 'root-result', parentId: 'root-assistant', timestamp: modifiedAt,
+      message: {
+        role: 'toolResult', timestamp: Date.parse(modifiedAt), toolCallId: 'root-call', toolName: 'subagent',
+        content: [{ type: 'text', text: 'Async delegate launched' }],
+        details: { mode: 'single', runId, toolCallId: 'root-call', results: [] },
+      },
+    },
+    {
+      type: 'custom_message', customType: 'subagent-notify', id: 'root-notify', parentId: 'root-result',
+      timestamp: modifiedAt, content: 'Background task completed: delegate', display: false,
+      details: { runs: [{ agent: 'delegate', status: 'completed', runId, sessionLabel: 'Session file', sessionValue: fakeAbsoluteChild }] },
+    },
+    {
+      type: 'message', id: 'root-finished', parentId: 'root-notify', timestamp: modifiedAt,
+      message: { role: 'assistant', timestamp: Date.parse(modifiedAt), content: [{ type: 'text', text: 'Delegate finished' }] },
+    },
+  ])
+  const childContent = content([
+    { type: 'session', version: 3, id: 'project-root-child', timestamp: modifiedAt, cwd: '/work/demo', parentSession: 'project-root-parent' },
+    {
+      type: 'message', id: 'child-user', parentId: null, timestamp: modifiedAt,
+      message: { role: 'user', timestamp: Date.parse(modifiedAt), content: 'Project-root child' },
+    },
+  ])
+
+  await mkdir(path.dirname(parentFile), { recursive: true })
+  await mkdir(path.dirname(childFile), { recursive: true })
+  await writeFile(parentFile, parentContent)
+  await writeFile(childFile, childContent)
+  try {
+    const resolveStatuses: number[] = []
+    page.on('response', (response) => {
+      if (response.url().includes('/api/resolve')) resolveStatuses.push(response.status())
+    })
+    await page.goto('/#token=dev-token')
+    await page.locator('.session-item').filter({ hasText: 'Project-root navigation' }).click()
+    await expect(page.locator('.header-session strong')).toHaveText('Project-root navigation')
+
+    await page.getByRole('button', { name: 'View subagent process: delegate' }).click()
+
+    await expect(page.locator('.header-session strong')).toHaveText('Project-root child')
+    expect(resolveStatuses).toEqual([200])
+    await expect(page.getByRole('alert')).toHaveCount(0)
+  } finally {
+    await rm(parentFile, { force: true })
+    await rm(path.join(sessionRoot, parentStem), { recursive: true, force: true })
+  }
 })
 
 test('opens workflow children from the invoking subagent call', async ({ page }) => {
@@ -201,13 +341,17 @@ test('opens workflow children from the invoking subagent call', async ({ page })
       message: { role: 'assistant', content: [{ type: 'text', text: 'Workers finished' }] },
     },
   ])
-  const childContents = children.map((child, index) => [childPaths[index], content([
-    { type: 'session', version: 3, id: child.runId, timestamp: modifiedAt, cwd, parentSession: 'workflow-parent' },
-    {
-      type: 'message', id: `${child.runId}-user`, parentId: null, timestamp: modifiedAt,
-      message: { role: 'user', timestamp: Date.parse(modifiedAt), content: `Workflow child session: ${child.agent}` },
-    },
-  ])] as const)
+  const childContents = children.map((child, index) => {
+    const childPath = childPaths[index]
+    if (!childPath) throw new Error(`Expected a child path for workflow child ${child.runId}`)
+    return [childPath, content([
+      { type: 'session', version: 3, id: child.runId, timestamp: modifiedAt, cwd, parentSession: 'workflow-parent' },
+      {
+        type: 'message', id: `${child.runId}-user`, parentId: null, timestamp: modifiedAt,
+        message: { role: 'user', timestamp: Date.parse(modifiedAt), content: `Workflow child session: ${child.agent}` },
+      },
+    ])] as const
+  })
   const sessionContents = new Map<string, string>([[parentPath, parentContent], ...childContents])
   const requestedPaths: string[] = []
 
@@ -216,7 +360,7 @@ test('opens workflow children from the invoking subagent call', async ({ page })
       json: {
         root: '/synthetic/sessions', currentCwd: cwd,
         projects: [{ cwd, name: 'demo', count: 1, latestModifiedAt: modifiedAt }],
-        sessions: [{ token: parentToken, id: 'workflow-parent', title: 'Workflow parent', cwd, timestamp: modifiedAt, modifiedAt, relativePath: parentPath }],
+        sessions: [{ token: parentToken, id: 'workflow-parent', title: 'Workflow parent', cwd, timestamp: modifiedAt, modifiedAt, fileVersion: parentToken, relativePath: parentPath }],
         warnings: [],
       },
     })
@@ -230,7 +374,7 @@ test('opens workflow children from the invoking subagent call', async ({ page })
       return
     }
     requestedPaths.push(relativePath)
-    await route.fulfill({ json: { token, relativePath, modifiedAt, content: sessionContent } })
+    await route.fulfill({ json: { token, relativePath, modifiedAt, fileVersion: token, content: sessionContent } })
   })
   await page.route('**/api/resolve**', async (route) => {
     const searchParams = new URL(route.request().url()).searchParams
@@ -244,7 +388,7 @@ test('opens workflow children from the invoking subagent call', async ({ page })
     }
     requestedPaths.push(relativePath)
     await route.fulfill({
-      json: { token: encodeSessionToken(relativePath), relativePath, modifiedAt, content: sessionContent },
+      json: { token: encodeSessionToken(relativePath), relativePath, modifiedAt, fileVersion: encodeSessionToken(relativePath), content: sessionContent },
     })
   })
 
@@ -287,7 +431,11 @@ test('browses a Pi session end to end on desktop', async ({ page }) => {
   // usage) are filtered out when the viewer opens.
   const systemFilter = page.getByLabel('System', { exact: true })
   await expect(systemFilter).not.toBeChecked()
-  await expect(page.locator('.event-row')).toHaveCount(10)
+  // The final Assistant has no request observation, so its two request-state
+  // slots are retained as explicitly labeled Pi Native fallbacks.
+  await expect(page.locator('.event-row')).toHaveCount(12)
+  await expect(page.locator('.event-row[data-event-id="current:native-system-prompt"]')).toContainText('Pi Native Prompt')
+  await expect(page.locator('.event-row[data-event-id="current:native-tool-definitions"]')).toContainText('Pi Native Tool Definitions')
   const llmOutputStarts = page.locator('.event-row.llm-output-group-start')
   await expect(llmOutputStarts).toHaveCount(2)
   const firstGroupId = await llmOutputStarts.first().getAttribute('data-llm-output-group')
@@ -302,8 +450,13 @@ test('browses a Pi session end to end on desktop', async ({ page }) => {
   // Event identity must remain visually consistent across filter, title,
   // node, selection and inspector. Do not collapse these semantic colours.
   const visualRoles = await page.locator('.event-row').evaluateAll(rows => {
-    const titles = rows.map(row => getComputedStyle(row.querySelector('.event-title-line strong')!).color)
-    const nodes = rows.map(row => getComputedStyle(row.querySelector('.track-dot')!).color)
+    const colorOf = (row: Element, selector: string): string => {
+      const element = row.querySelector(selector)
+      if (!element) throw new Error(`Expected ${selector} in every timeline row.`)
+      return getComputedStyle(element).color
+    }
+    const titles = rows.map(row => colorOf(row, '.event-title-line strong'))
+    const nodes = rows.map(row => colorOf(row, '.track-dot'))
     return { titleColors: new Set(titles).size, mismatches: titles.filter((color, index) => color !== nodes[index]).length }
   })
   expect(visualRoles.titleColors).toBeGreaterThan(1)
@@ -320,7 +473,7 @@ test('browses a Pi session end to end on desktop', async ({ page }) => {
   // every one of them is marked, and no other row is.
   const markedRows = page.locator('.event-row').filter({ has: page.locator('.event-context-mark') })
   await expect(markedRows).toHaveCount(4)
-  await expect(page.locator('.event-context-mark').first()).toContainText('Not in model context')
+  await expect(page.locator('.event-context-mark').first()).toContainText('Context edit removed')
   await expect(markedRows.filter({ hasText: 'Thinking' })).toHaveCount(1)
   await expect(markedRows.filter({ hasText: '当前分支回复' })).toHaveCount(0)
   // Turn header and branch bar report the native persisted context projection.
@@ -337,8 +490,12 @@ test('browses a Pi session end to end on desktop', async ({ page }) => {
   // Entry types Pi documents beyond messages: a context edit and a usage entry.
   // Both are `system` events, so the filter has to bring them back first.
   await systemFilter.check()
-  await expect(page.locator('.event-row')).toHaveCount(14)
-  const contextEditRow = page.locator('.event-row').filter({ hasText: 'Context Edit' })
+  await expect(page.locator('.event-row')).toHaveCount(16)
+  await expect(page.locator('.event-row[data-event-id="current:native-system-prompt"]')).toHaveCount(1)
+  await expect(page.locator('.event-row[data-event-id="current:native-tool-definitions"]')).toHaveCount(1)
+  const contextEditRow = page.locator('.event-row').filter({
+    has: page.locator('.event-title-line strong').filter({ hasText: /^Context Edit$/ }),
+  })
   await expect(contextEditRow).toHaveCount(1)
   await contextEditRow.click()
   await expect(page.locator('.content-view pre')).toContainText('Target: assistant')
@@ -363,14 +520,15 @@ test('browses a Pi session end to end on desktop', async ({ page }) => {
 
   const firstTurnEvents = page.locator('.event-row[data-turn-id="turn-1"]')
   await expect(firstTurnEvents.first()).toHaveClass(/event--user/)
-  const nativeRow = firstTurnEvents.and(page.locator('.event--system-prompt'))
-  await expect(nativeRow).toHaveCount(1)
-  await nativeRow.click()
+  const setupEvents = page.locator('.event-row[data-turn-id="turn-setup"]')
+  const promptRow = setupEvents.and(page.locator('.event--system-prompt'))
+  await expect(promptRow).toHaveCount(1)
+  await promptRow.click()
   await page.getByRole('tab', { name: 'Composition' }).click()
   const inspector = page.locator('.inspector')
-  await expect(inspector.locator('.prompt-composition')).toContainText('Project Context')
+  await expect(inspector.locator('.prompt-composition')).toContainText('project_context')
   await expect(inspector.locator('.tool-definitions-view')).toHaveCount(0)
-  const definitionsRow = firstTurnEvents.and(page.locator('.event--tool-definitions'))
+  const definitionsRow = setupEvents.and(page.locator('.event--tool-definitions'))
   await expect(definitionsRow).toHaveCount(1)
   await definitionsRow.click()
   await expect(inspector.locator('[role="tab"]')).toHaveText(['Overview', 'Content', 'Raw'])
@@ -422,15 +580,18 @@ test('browses a Pi session end to end on desktop', async ({ page }) => {
       return parent.right - box.right <= tolerance
     }
     const header = document.querySelector('.turn-group > header:has(.turn-context-note)')
-    const bar = document.querySelector('.branch-bar')!
-    const barChildren = [...bar.children] as HTMLElement[]
-    const summary = bar.querySelector('.context-summary')!
-    const count = barChildren.find((el) => el.classList.contains('context-summary') === false && el.tagName === 'SPAN')!
+    const bar = document.querySelector('.branch-bar')
+    const summary = bar?.querySelector('.context-summary')
+    const count = bar ? [...bar.children].find((el) =>
+      !el.classList.contains('context-summary') && el.tagName === 'SPAN') : undefined
+    const headerCount = header?.children.item(1)
+    const headerNote = header?.lastElementChild
+    if (!header || !bar || !summary || !count || !headerCount || !headerNote) {
+      throw new Error('Expected the branch summary and context-exclusion header fixture elements')
+    }
     return {
-      headerNoteRightAligned: header ? near(header.lastElementChild!, header, 20) : false,
-      headerCountBeforeNote: header
-        ? header.children[1].getBoundingClientRect().right <= header.lastElementChild!.getBoundingClientRect().left
-        : false,
+      headerNoteRightAligned: near(headerNote, header, 20),
+      headerCountBeforeNote: headerCount.getBoundingClientRect().right <= headerNote.getBoundingClientRect().left,
       summaryRightAligned: near(summary, bar, 20),
       countBeforeSummary: count.getBoundingClientRect().right <= summary.getBoundingClientRect().left,
     }
@@ -559,12 +720,12 @@ test('browses a Pi session end to end on desktop', async ({ page }) => {
   await page.locator('.event-subagent-options').getByRole('button', { name: /worker-b/ }).click()
   await expect(actionError).toBeVisible()
   await expect(actionError).toContainText('Failed to load subagent session')
-  await expect(actionError).toContainText('The operation failed.')
+  await expect(actionError).toContainText('No session file found for demo/subagent-artifacts/worker-b.jsonl')
   await expect(page.locator('.event-row')).toHaveCount(rowsBeforeChildNavigation)
   await expect(page.locator('.load-state.is-error')).toHaveCount(0)
   await page.locator('.lang-toggle-button').click()
   await expect(actionError).toContainText('加载子 Agent 会话失败')
-  await expect(actionError).toContainText('操作失败。')
+  await expect(actionError).toContainText('No session file found for demo/subagent-artifacts/worker-b.jsonl')
   await page.locator('.lang-toggle-button').click()
   await expect(actionError).toContainText('Failed to load subagent session')
   await actionError.locator('button').click()
@@ -575,8 +736,10 @@ test('browses a Pi session end to end on desktop', async ({ page }) => {
     const box = element.getBoundingClientRect()
     return { left: box.left, right: box.right }
   }))
-  expect(columns[0].right).toBeLessThanOrEqual(columns[1].left + 1)
-  expect(columns[1].right).toBeLessThanOrEqual(columns[2].left + 1)
+  const [sidebarColumn, mainColumn, inspectorColumn] = columns
+  if (!sidebarColumn || !mainColumn || !inspectorColumn) throw new Error('Expected three viewer columns')
+  expect(sidebarColumn.right).toBeLessThanOrEqual(mainColumn.left + 1)
+  expect(mainColumn.right).toBeLessThanOrEqual(inspectorColumn.left + 1)
 
   // The failed subagent jump sends a single resolve request to the server and is expected to 404.
   const expectedProbes = browserErrors.filter((entry) => /404 \(Not Found\) @ http:\/\/[^ ]+\/api\/resolve\?/.test(entry))

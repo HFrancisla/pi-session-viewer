@@ -1,5 +1,5 @@
 import { AlertTriangle, Bot, Boxes, Brain, CheckCheck, CheckCircle2, ChevronDown, CircleUserRound, Cog, CornerDownRight, EyeOff, ScrollText, Square, Wrench, XCircle } from 'lucide-react'
-import { GroupedVirtuoso, type GroupedVirtuosoHandle, type GroupProps } from 'react-virtuoso'
+import { GroupedVirtuoso, type GroupedVirtuosoHandle, type GroupProps, type ListRange } from 'react-virtuoso'
 import { forwardRef, memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ComponentType } from 'react'
 import { buildCausalLayout, causalLaneX, type CausalEventLayout } from '../../core/causal-layout'
 import { allEventKinds } from '../../core/event-kinds'
@@ -141,9 +141,9 @@ const EventRow = memo(function EventRow({ event, index, eventCount, turnId, sele
       data-event-id={event.id}
       data-turn-id={turnId}
       aria-label={contextStateLabel ? `${accessibilityLabel} · ${contextStateLabel}` : accessibilityLabel}
-      onPointerDown={(pointerEvent) => {
-        if (pointerEvent.button !== 0
-          || (pointerEvent.target instanceof Element && pointerEvent.target.closest('.event-subagent-tag, .event-subagent-choice'))) return
+      onMouseDown={(mouseEvent) => {
+        if (mouseEvent.button !== 0
+          || (mouseEvent.target instanceof Element && mouseEvent.target.closest('.event-subagent-tag, .event-subagent-choice'))) return
         onFocusEvent(index)
       }}
       onClick={() => {
@@ -200,7 +200,7 @@ const EventRow = memo(function EventRow({ event, index, eventCount, turnId, sele
               title={event.contextExclusion.state === 'omitted' ? t.timeline.contextOmittedTitle : t.timeline.contextNotInContextTitle}
             >
               <EyeOff size={12} />
-              <span>{t.timeline.contextOmitted}</span>
+              <span>{contextStateLabel}</span>
             </span>
           )}
           {event.contextEdit && (
@@ -211,16 +211,12 @@ const EventRow = memo(function EventRow({ event, index, eventCount, turnId, sele
                   ? t.timeline.contextTarget(event.summary.replace(/^Target: /, ''))
                   : t.timeline.contextTargetMissing}
               </span>
-              {event.contextEdit.affectedEntryIds.length > 1 && (
-                <span className="context-target-extra">
-                  {t.timeline.contextTargetAffected(event.contextEdit.affectedEntryIds.length)}
-                </span>
-              )}
             </span>
           )}
         </span>
         <span className="event-summary">{localizeSummary(event)}</span>
       </span>
+      {focused && <span className="event-focus-ring" aria-hidden="true" />}
     </div>
   )
 })
@@ -299,7 +295,8 @@ export const Timeline = forwardRef<TimelineHandle, TimelineProps>(function Timel
     const queue = [highlightedCallId, ...groupCallIds]
     const visited = new Set<string>([highlightedCallId])
     while (queue.length > 0) {
-      const current = queue.pop()!
+      const current = queue.pop()
+      if (current === undefined) break
       const neighbors = overlappingGraph.get(current)
       if (neighbors) {
         for (const neighbor of neighbors) {
@@ -335,11 +332,14 @@ export const Timeline = forwardRef<TimelineHandle, TimelineProps>(function Timel
     return boundaries
   }, [turns])
 
-  const timelineItems = useMemo<TimelineItem[]>(() => turns.flatMap((turn) => turn.events.map((event) => ({
-    event,
-    turnId: turn.id,
-    llmOutputBoundary: llmOutputBoundaries.get(event.id),
-  }))), [llmOutputBoundaries, turns])
+  const timelineItems = useMemo<TimelineItem[]>(() => turns.flatMap((turn) => turn.events.map((event) => {
+    const llmOutputBoundary = llmOutputBoundaries.get(event.id)
+    return {
+      event,
+      turnId: turn.id,
+      ...(llmOutputBoundary ? { llmOutputBoundary } : {}),
+    }
+  })), [llmOutputBoundaries, turns])
   const groupCounts = useMemo(() => turns.map((turn) => turn.events.length), [turns])
   const timelineItemKey = useCallback((index: number) => timelineItems[index]?.event.id ?? index, [timelineItems])
   const eventIndexById = useMemo(() => new Map(timelineItems.map(({ event }, index) => [event.id, index])), [timelineItems])
@@ -351,6 +351,9 @@ export const Timeline = forwardRef<TimelineHandle, TimelineProps>(function Timel
   const scrollContainerRef = useRef<HTMLElement | null>(null)
   const virtuosoRef = useRef<GroupedVirtuosoHandle>(null)
   const [focusedEventId, setFocusedEventId] = useState<string | null>(null)
+  const [activeDescendant, setActiveDescendant] = useState<string | undefined>()
+  const focusedEventIdRef = useRef<string | null>(null)
+  const visibleRangeRef = useRef<ListRange | null>(null)
   const focusedEventIndexRef = useRef<number | null>(null)
   const pendingFocusEventIdRef = useRef<string | null>(null)
   const focusRequestRef = useRef(0)
@@ -382,13 +385,29 @@ export const Timeline = forwardRef<TimelineHandle, TimelineProps>(function Timel
 
   useImperativeHandle(ref, () => ({ getViewport }), [getViewport])
 
+  const setFocusedEvent = useCallback((eventId: string | null) => {
+    focusedEventIdRef.current = eventId
+    setFocusedEventId(eventId)
+  }, [])
+
+  const syncActiveDescendant = useCallback((eventId: string | null, index: number | null) => {
+    const range = visibleRangeRef.current
+    const next = eventId && index != null && range
+      && index >= range.startIndex && index <= range.endIndex
+      ? `event-row-${eventId}`
+      : undefined
+    setActiveDescendant((current) => current === next ? current : next)
+  }, [])
+
   const onFocusEvent = useCallback((index: number) => {
     focusRequestRef.current += 1
     pendingFocusEventIdRef.current = null
     focusedEventIndexRef.current = index
-    setFocusedEventId(timelineItems[index]?.event.id ?? null)
+    const eventId = timelineItems[index]?.event.id ?? null
+    setFocusedEvent(eventId)
+    syncActiveDescendant(eventId, eventId ? index : null)
     scrollContainerRef.current?.focus()
-  }, [timelineItems])
+  }, [setFocusedEvent, syncActiveDescendant, timelineItems])
 
   const focusEventAtIndex = useCallback((index: number) => {
     const item = timelineItems[index]
@@ -396,7 +415,8 @@ export const Timeline = forwardRef<TimelineHandle, TimelineProps>(function Timel
 
     focusedEventIndexRef.current = index
     pendingFocusEventIdRef.current = item.event.id
-    setFocusedEventId(null)
+    setFocusedEvent(null)
+    syncActiveDescendant(null, null)
     const request = ++focusRequestRef.current
     virtuosoRef.current?.scrollIntoView({
       index,
@@ -404,13 +424,19 @@ export const Timeline = forwardRef<TimelineHandle, TimelineProps>(function Timel
       done: () => {
         if (focusRequestRef.current !== request) return
         pendingFocusEventIdRef.current = null
-        setFocusedEventId(item.event.id)
+        setFocusedEvent(item.event.id)
+        syncActiveDescendant(item.event.id, index)
       },
     })
-  }, [timelineItems])
+  }, [setFocusedEvent, syncActiveDescendant, timelineItems])
 
   const onMoveFocus = useCallback((direction: -1 | 1) => {
-    const currentIndex = focusedEventIndexRef.current ?? 0
+    const focusedIndex = focusedEventIndexRef.current
+    const visibleRange = visibleRangeRef.current
+    const currentIndex = focusedIndex != null && visibleRange
+      && focusedIndex >= visibleRange.startIndex && focusedIndex <= visibleRange.endIndex
+      ? focusedIndex
+      : visibleRange?.startIndex ?? focusedIndex ?? 0
     const nextIndex = Math.max(0, Math.min(timelineItems.length - 1, currentIndex + direction))
     if (nextIndex !== currentIndex) focusEventAtIndex(nextIndex)
   }, [focusEventAtIndex, timelineItems.length])
@@ -422,20 +448,28 @@ export const Timeline = forwardRef<TimelineHandle, TimelineProps>(function Timel
       focusRequestRef.current += 1
       pendingFocusEventIdRef.current = null
       focusedEventIndexRef.current = null
-      setFocusedEventId(null)
+      setFocusedEvent(null)
+      syncActiveDescendant(null, null)
       if (scrollContainerRef.current === document.activeElement && timelineItems.length > 0) {
         focusEventAtIndex(0)
       }
     } else if (focusedIndex != null) {
       focusedEventIndexRef.current = focusedIndex
+      syncActiveDescendant(focusedEventId, focusedIndex)
     }
-  }, [eventIndexById, focusEventAtIndex, focusedEventId, timelineItems.length])
+  }, [eventIndexById, focusEventAtIndex, focusedEventId, setFocusedEvent, syncActiveDescendant, timelineItems.length])
 
   const onTimelineFocus = useCallback((focusEvent: React.FocusEvent<HTMLDivElement>) => {
-    if (focusEvent.target === focusEvent.currentTarget && focusedEventIndexRef.current == null && timelineItems.length > 0) {
-      focusEventAtIndex(0)
+    if (focusEvent.target !== focusEvent.currentTarget || timelineItems.length === 0) return
+    const focusedIndex = focusedEventIndexRef.current
+    const visibleRange = visibleRangeRef.current
+    if (visibleRange
+      && (focusedIndex == null || focusedIndex < visibleRange.startIndex || focusedIndex > visibleRange.endIndex)) {
+      onFocusEvent(visibleRange.startIndex)
+      return
     }
-  }, [focusEventAtIndex, timelineItems.length])
+    if (focusedIndex == null) focusEventAtIndex(0)
+  }, [focusEventAtIndex, onFocusEvent, timelineItems.length])
 
   const onTimelineKeyDown = useCallback((keyboardEvent: React.KeyboardEvent<HTMLDivElement>) => {
     // Nested subagent controls own their keyboard events; the grid handles only its own focus.
@@ -448,11 +482,21 @@ export const Timeline = forwardRef<TimelineHandle, TimelineProps>(function Timel
 
     if (keyboardEvent.key === 'Enter' || keyboardEvent.key === ' ') {
       keyboardEvent.preventDefault()
-      const focusedIndex = focusedEventIndexRef.current ?? 0
+      const current = focusedEventIndexRef.current
+      const visibleRange = visibleRangeRef.current
+      const focusedIndex = current != null && visibleRange
+        && current >= visibleRange.startIndex && current <= visibleRange.endIndex
+        ? current
+        : visibleRange?.startIndex ?? current ?? 0
       const item = timelineItems[focusedIndex]
       if (item) stableSelectEvent(item.event)
     }
   }, [onMoveFocus, stableSelectEvent, timelineItems])
+
+  const onRangeChanged = useCallback((range: ListRange) => {
+    visibleRangeRef.current = range
+    syncActiveDescendant(focusedEventIdRef.current, focusedEventIndexRef.current)
+  }, [syncActiveDescendant])
 
   const focusedEventIndex = focusedEventId == null ? undefined : eventIndexById.get(focusedEventId)
   const focusedItem = focusedEventIndex == null ? undefined : timelineItems[focusedEventIndex]
@@ -510,6 +554,7 @@ export const Timeline = forwardRef<TimelineHandle, TimelineProps>(function Timel
     let secondFrame = 0
     let attempts = 0
     let cancelled = false
+    const scrollTop = restorePosition.scrollTop
     const restoreWhenReady = () => {
       if (cancelled) return
       const container = scrollContainerRef.current
@@ -539,13 +584,13 @@ export const Timeline = forwardRef<TimelineHandle, TimelineProps>(function Timel
           }
         }
         restoreFrameRef.current = requestAnimationFrame(correctAfterMeasurement)
-      } else if (restorePosition.scrollTop != null) {
-        const scrollToTop = restorePosition.scrollTop === 0 && restorePosition.eventId == null
+      } else if (scrollTop != null) {
+        const scrollToTop = scrollTop === 0 && restorePosition.eventId == null
         if (scrollToTop) virtuoso.scrollToIndex({ index: 0, align: 'start', behavior: 'auto' })
-        container.scrollTop = restorePosition.scrollTop
+        container.scrollTop = scrollTop
         secondFrame = requestAnimationFrame(() => {
           if (cancelled) return
-          container.scrollTop = restorePosition.scrollTop!
+          container.scrollTop = scrollTop
           onRestorePositionApplied(restorePosition.key)
         })
       } else if (index != null) {
@@ -615,7 +660,9 @@ export const Timeline = forwardRef<TimelineHandle, TimelineProps>(function Timel
         <label htmlFor="branch-select">{t.timeline.branchLabel}</label>
         <select id="branch-select" value={selectedLeafId ?? ''} onChange={(event) => onSelectBranch(event.target.value)}>
           {session.branches.map((branch) => (
-            <option key={branch.leafId} value={branch.leafId}>{localizeTitle(branch.label)}</option>
+            <option key={branch.leafId} value={branch.leafId}>
+              {branch.labelSource === 'generated' ? localizeTitle(branch.label) : branch.label}
+            </option>
           ))}
         </select>
         <span>{t.timeline.visibleEvents(visibleEventCount)}</span>
@@ -643,7 +690,7 @@ export const Timeline = forwardRef<TimelineHandle, TimelineProps>(function Timel
           role="grid"
           aria-label={t.timeline.ariaLabel}
           aria-describedby="timeline-keyboard-help"
-          aria-activedescendant={focusedEventId ? `event-row-${focusedEventId}` : undefined}
+          aria-activedescendant={activeDescendant}
           tabIndex={0}
           onFocus={onTimelineFocus}
           onKeyDown={onTimelineKeyDown}
@@ -652,10 +699,12 @@ export const Timeline = forwardRef<TimelineHandle, TimelineProps>(function Timel
           groupCounts={groupCounts}
           defaultItemHeight={68}
           overscan={{ main: 300, reverse: 300 }}
+          rangeChanged={onRangeChanged}
           scrollerRef={setScrollContainer}
           computeItemKey={timelineItemKey}
           groupContent={(groupIndex) => {
             const turn = turns[groupIndex]
+            if (!turn) return null
             return (
               <header role="row">
                 <span role="gridcell">{localizeTitle(turn.label)}</span>
@@ -679,13 +728,13 @@ export const Timeline = forwardRef<TimelineHandle, TimelineProps>(function Timel
                 focused={focusedEventId === item.event.id}
                 causal={causalLayout.byEventId.get(item.event.id) ?? { segments: [] }}
                 maxLanes={causalLayout.maxLanes}
-                highlightedCallId={highlightedCallId}
+                {...(highlightedCallId !== undefined ? { highlightedCallId } : {})}
                 mutedCallIds={mutedCallIds}
                 clockLabel={clockLabels.get(item.event.id) ?? ''}
-                llmOutputBoundary={item.llmOutputBoundary}
+                {...(item.llmOutputBoundary ? { llmOutputBoundary: item.llmOutputBoundary } : {})}
                 onSelectEvent={stableSelectEvent}
                 onFocusEvent={onFocusEvent}
-                onOpenSubagent={stableOpenSubagent}
+                {...(onOpenSubagent ? { onOpenSubagent: stableOpenSubagent } : {})}
               />
             )
           }}

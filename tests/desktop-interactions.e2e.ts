@@ -1,4 +1,5 @@
-import { expect, test } from '@playwright/test'
+import assert from 'node:assert/strict'
+import { expect, test } from './helpers/playwright'
 
 test('scope tabs have keyboard navigation and a named panel', async ({ page }) => {
   await page.goto('/#token=dev-token')
@@ -21,6 +22,17 @@ test('scope tabs have keyboard navigation and a named panel', async ({ page }) =
   await expect(current).toBeFocused()
 })
 
+test('a fresh panel token clears a stale project override from the previous launch', async ({ page }) => {
+  await page.addInitScript(() => {
+    sessionStorage.setItem('pi-session-viewer.initial-cwd', '/workspace/stale-project')
+  })
+
+  await page.goto('/#token=dev-token')
+
+  await expect(page.getByRole('tab', { name: 'Current Project (1)' })).toBeVisible()
+  expect(await page.evaluate(() => sessionStorage.getItem('pi-session-viewer.initial-cwd'))).toBeNull()
+})
+
 test('all event filters are directly reachable at minimum desktop width', async ({ page }) => {
   await page.setViewportSize({ width: 1024, height: 844 })
   await page.goto('/#token=dev-token')
@@ -32,7 +44,9 @@ test('all event filters are directly reachable at minimum desktop width', async 
     await expect(option).toBeVisible()
     const box = await option.boundingBox()
     const bounds = await group.boundingBox()
-    expect(box!.x + box!.width).toBeLessThanOrEqual(bounds!.x + bounds!.width + 1)
+    assert.ok(box, 'expected a visible filter option bounding box')
+    assert.ok(bounds, 'expected a visible filter group bounding box')
+    expect(box.x + box.width).toBeLessThanOrEqual(bounds.x + bounds.width + 1)
   }
   const first = options.first()
   const checked = await first.isChecked()
@@ -56,13 +70,39 @@ test('catalog preserves and exposes every warning instead of silently truncating
 })
 
 test('Chinese UI localizes generated metadata but not the raw transcript', async ({ page }) => {
+  await page.route('**/api/sessions', async (route) => {
+    const original = await (await route.fetch()).json()
+    const projects = original.projects.map((project: Record<string, unknown>, index: number) => (
+      index === 0 ? { ...project, name: 'User' } : project
+    ))
+    const sessions = original.sessions.map((session: Record<string, unknown>) => ({
+      ...session,
+      projectName: 'User',
+    }))
+    await route.fulfill({ json: { ...original, projects, sessions } })
+  })
+  await page.route('**/api/sessions/*', async (route) => {
+    const original = await (await route.fetch()).json()
+    const content = String(original.content).split('\n').map((line) => {
+      if (!line.includes('"type":"label"')) return line
+      const record = JSON.parse(line) as Record<string, unknown>
+      return JSON.stringify({ ...record, label: 'User' })
+    }).join('\n')
+    await route.fulfill({ json: { ...original, content } })
+  })
   await page.goto('/#token=dev-token')
   await expect(page.locator('.event-row').first()).toBeVisible()
   await page.locator('.lang-toggle-button').click()
-  await expect(page.locator('.event--system-prompt .event-summary').first()).toContainText('分区')
+  await expect(page.locator('.event--system-prompt .event-title-line strong').first()).toHaveText('系统提示词')
+  await expect(page.locator('.event--system-prompt .event-summary').first()).toContainText('You are a coding assistant')
   await page.locator('.event-row.event--user').first().click()
   await expect(page.getByRole('tab', { name: '原始数据' })).toBeVisible()
   await expect(page.locator('.event-row.event--user .event-summary')).toContainText('检查测试是否通过')
+  await expect(page.locator('#branch-select option', { hasText: 'User' })).toHaveText('User')
+  await expect(page.locator('#branch-select option', { hasText: '当前分支' })).toHaveText('当前分支')
+  await page.getByRole('tab', { name: '全部 (1)' }).click()
+  await expect(page.locator('.session-item').first()).toContainText('User')
+  await expect(page.locator('.session-item').first()).not.toContainText('用户')
 })
 
 test('missing-token guidance remains usable after a desktop session', async ({ page }) => {
@@ -85,11 +125,14 @@ test('timeline grid preserves independent subagent buttons and keyboard selectio
   await expect(page.locator('.event-subagent-options')).toBeVisible()
   await expect(subagent).toBeFocused()
   const menu = page.locator('.event-subagent-options')
-  const anchor = (await subagent.boundingBox())!
-  const popup = (await menu.boundingBox())!
+  const anchor = await subagent.boundingBox()
+  const popup = await menu.boundingBox()
+  assert.ok(anchor, 'expected a visible subagent anchor')
+  assert.ok(popup, 'expected a visible subagent popup')
   expect(popup.x).toBeGreaterThanOrEqual(0)
   expect(popup.y).toBeGreaterThanOrEqual(0)
-  const viewport = page.viewportSize()!
+  const viewport = page.viewportSize()
+  assert.ok(viewport, 'expected a configured desktop viewport')
   expect(popup.x + popup.width).toBeLessThanOrEqual(viewport.width)
   expect(popup.y + popup.height).toBeLessThanOrEqual(viewport.height)
   expect(popup.y >= anchor.y + anchor.height || popup.y + popup.height <= anchor.y).toBe(true)
@@ -114,9 +157,12 @@ test('timeline grid preserves independent subagent buttons and keyboard selectio
 test('language switch identifies both the current and target languages', async ({ page }) => {
   await page.goto('/#token=dev-token')
   const button = page.locator('.lang-toggle-button')
+  await expect(page.locator('html')).toHaveAttribute('lang', 'en')
   await expect(button).toHaveAttribute('aria-label', 'Language: English. Switch to Chinese')
   await button.click()
+  await expect(page.locator('html')).toHaveAttribute('lang', 'zh-CN')
   await expect(button).toHaveAttribute('aria-label', '当前语言：中文，切换为英语')
   await button.click()
+  await expect(page.locator('html')).toHaveAttribute('lang', 'en')
   await expect(button).toHaveAttribute('aria-label', 'Language: English. Switch to Chinese')
 })

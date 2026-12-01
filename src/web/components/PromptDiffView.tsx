@@ -1,10 +1,9 @@
 import { Info } from 'lucide-react'
 import { useMemo, useState } from 'react'
-import { computeLineDiff, diffPersistedStateLines, formatDiffLineTooltip } from '../../core/native-diff'
+import { computeLineDiff, formatDiffLineTooltip } from '../../core/prompt-diff'
 import type { TimelineEvent } from '../../core/types'
 import { useI18n } from '../i18n'
 import { CopyButton } from './CopyButton'
-import { getSystemMessageText } from '@earendil-works/pi-ai/utils/text'
 import { renderVanillaBaseline, type VanillaBaseline } from '../../core/vanilla-baseline'
 
 declare const __PI_VANILLA_BASELINE__: VanillaBaseline
@@ -13,12 +12,19 @@ const baseline = __PI_VANILLA_BASELINE__
 export function PromptDiffView({ event, cwd }: { event: TimelineEvent; cwd?: string }) {
   const { t } = useI18n()
   const state = event.persistedState
-  const [selectedMode, setMode] = useState<'previous' | 'vanilla'>(state?.previous ? 'previous' : 'vanilla')
-  const mode = state?.previous ? selectedMode : 'vanilla'
-  const diffResult = useMemo(() => state && (mode === 'previous'
-    ? diffPersistedStateLines(state)
-    : computeLineDiff(renderVanillaBaseline(baseline, state.message, cwd), getSystemMessageText(state.message))
-  ), [state, mode, cwd])
+  const effective = event.effectiveState?.prompt
+  const previousEffective = event.effectiveState?.previousPrompt
+  const hasPrevious = Boolean(previousEffective)
+  const [selectedMode, setMode] = useState<'previous' | 'vanilla'>(hasPrevious ? 'previous' : 'vanilla')
+  const mode = hasPrevious ? selectedMode : 'vanilla'
+  const diffResult = useMemo(() => {
+    if (mode === 'previous') {
+      if (effective && previousEffective) return computeLineDiff(previousEffective.text, effective.text)
+      return undefined
+    }
+    if (!effective) return undefined
+    return computeLineDiff(renderVanillaBaseline(baseline, state?.message, cwd), effective.text)
+  }, [state, effective, previousEffective, mode, cwd])
   const diffText = useMemo(() => (diffResult?.lines ?? []).map(line => {
     const prefix = line.type === 'added' ? '+ ' : line.type === 'removed' ? '- ' : '  '
     return `${prefix}${line.text}`
@@ -27,6 +33,7 @@ export function PromptDiffView({ event, cwd }: { event: TimelineEvent; cwd?: str
   const addedCount = diffResult?.addedCount ?? 0
   const removedCount = diffResult?.removedCount ?? 0
   const isIdentical = !isUnavailable && addedCount === 0 && removedCount === 0
+  const previousTitle = previousEffective?.evidenceEntryId
 
   return (
     <div className="content-view diff-view">
@@ -41,11 +48,11 @@ export function PromptDiffView({ event, cwd }: { event: TimelineEvent; cwd?: str
             title={t.inspector.diff.removedLines(removedCount)}
           >-{removedCount}</span>
         </div>}
-        {state && <div className="prompt-diff-baseline-control" role="group" aria-label={t.inspector.diff.baselineLabel}>
+        {effective && <div className="prompt-diff-baseline-control" role="group" aria-label={t.inspector.diff.baselineLabel}>
           <span className="prompt-diff-baseline-label">{t.inspector.diff.baselineLabel}:</span>
-          {state.previous && <button type="button" className={`prompt-diff-baseline-pill${mode === 'previous' ? ' is-active' : ''}`}
+          {hasPrevious && <button type="button" className={`prompt-diff-baseline-pill${mode === 'previous' ? ' is-active' : ''}`}
             aria-pressed={mode === 'previous'}
-            title={state.previous.entryId}
+            title={previousTitle}
             onClick={() => setMode('previous')}>
             {t.inspector.diff.baselinePrevious}
           </button>}
@@ -60,7 +67,7 @@ export function PromptDiffView({ event, cwd }: { event: TimelineEvent; cwd?: str
       {isUnavailable ? (
         <div className="prompt-diff-empty">
           <Info size={20} />
-          <p>{state ? t.inspector.state.noBaseline : t.inspector.state.unknown}</p>
+          <p>{t.inspector.state.unknown}</p>
         </div>
       ) : isIdentical ? (
         <div className="prompt-diff-empty">

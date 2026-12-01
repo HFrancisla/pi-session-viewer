@@ -26,8 +26,11 @@ export function TabList<Value extends string>({ items, value, onChange, label, i
     const next = event.key === 'Home' ? 0
       : event.key === 'End' ? buttons.length - 1
       : (current + (event.key === 'ArrowRight' ? 1 : -1) + buttons.length) % buttons.length
-    buttons[next].focus()
-    onChange(items[next].value)
+    const nextButton = buttons[next]
+    const nextItem = items[next]
+    if (!nextButton || !nextItem) return
+    nextButton.focus()
+    onChange(nextItem.value)
   }
 
   return (

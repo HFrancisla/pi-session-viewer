@@ -1,5 +1,40 @@
 import { describe, expect, it } from 'vitest'
-import { truncate } from './format'
+import { formatDuration, messageContentText, truncate } from './format'
+
+describe('formatDuration', () => {
+  it('formats millisecond and second ranges without changing existing precision', () => {
+    expect(formatDuration(undefined)).toBe('Unrecorded')
+    expect(formatDuration(Number.NaN)).toBe('Unrecorded')
+    expect(formatDuration(-1)).toBe('Unrecorded')
+    expect(formatDuration(999)).toBe('999 ms')
+    expect(formatDuration(1_234)).toBe('1.2s')
+    expect(formatDuration(12_345)).toBe('12s')
+  })
+
+  it('carries rounded seconds into minutes instead of rendering 60 seconds', () => {
+    expect(formatDuration(59_400)).toBe('59s')
+    expect(formatDuration(59_500)).toBe('1m 0s')
+    expect(formatDuration(119_900)).toBe('2m 0s')
+    expect(formatDuration(125_400)).toBe('2m 5s')
+  })
+})
+
+describe('messageContentText', () => {
+  it('renders supported provider message blocks consistently', () => {
+    expect(messageContentText([
+      { type: 'text', text: 'answer' },
+      { type: 'thinking', thinking: 'reasoning' },
+      { type: 'image', mimeType: 'image/png' },
+      { type: 'image' },
+      { type: 'toolCall', name: 'read' },
+    ])).toBe('answer\n\nreasoning\n\n[Image image/png]\n\n[Image unknown format]')
+  })
+
+  it('keeps strings and ignores unsupported values', () => {
+    expect(messageContentText('plain text')).toBe('plain text')
+    expect(messageContentText({ type: 'text', text: 'not an array' })).toBe('')
+  })
+})
 
 /** The output `truncate` must keep producing, written the slow way. */
 function reference(value: string, max = 92): string {
@@ -10,18 +45,18 @@ function reference(value: string, max = 92): string {
 
 describe('truncate', () => {
   const cases: Array<[string, number?]> = [
-    ['', undefined],
-    ['   ', undefined],
-    ['\n\t  \r\n', undefined],
-    ['hello', undefined],
-    ['  hello   world  ', undefined],
-    ['a'.repeat(91), undefined],
-    ['a'.repeat(92), undefined],
+    [''],
+    ['   '],
+    ['\n\t  \r\n'],
+    ['hello'],
+    ['  hello   world  '],
+    ['a'.repeat(91)],
+    ['a'.repeat(92)],
     // Truncation boundary: the cut lands inside a whitespace run.
-    [`${'a'.repeat(90)}    b`, undefined],
+    [`${'a'.repeat(90)}    b`],
     // Content that is exactly `max` once collapsed, so no ellipsis is added.
-    [`${'a'.repeat(92)}    `, undefined],
-    [`${'a'.repeat(92)}    b`, undefined],
+    [`${'a'.repeat(92)}    `],
+    [`${'a'.repeat(92)}    b`],
     [`a${' '.repeat(200)}b`, 4],
     [`a b${' '.repeat(50)}`, 3],
     ['line one\nline two\nline three', 10],
@@ -35,18 +70,17 @@ describe('truncate', () => {
   })
 
   it('stops reading once the kept prefix is decided', () => {
-    // 截断只需要检查保留的前缀，不应扫描整个 10 MB 文本。
-    // 与同一台机器上的完整扫描基准比较，避免 CI 机器负载影响绝对时间阈值。
-    const huge = `${'word '.repeat(2_000_000)}tail`
-    const referenceStarted = performance.now()
-    const expected = reference(huge)
-    const referenceMs = performance.now() - referenceStarted
+    let highestRead = -1
+    const guarded = {
+      length: 10_000_000,
+      charAt(index: number) {
+        highestRead = Math.max(highestRead, index)
+        if (index > 100) throw new Error('truncate scanned beyond the required prefix')
+        return 'a'
+      },
+    } as unknown as string
 
-    const started = performance.now()
-    const result = truncate(huge)
-    const elapsed = performance.now() - started
-
-    expect(result).toBe(expected)
-    expect(elapsed).toBeLessThan(referenceMs / 4)
+    expect(truncate(guarded)).toBe(`${'a'.repeat(92)}…`)
+    expect(highestRead).toBeLessThanOrEqual(92)
   })
 })

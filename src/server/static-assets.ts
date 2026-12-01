@@ -7,6 +7,12 @@ export interface StaticAsset {
   cacheControl: string
 }
 
+const VITE_FINGERPRINTED_ASSET = /^assets\/.+-[A-Za-z0-9_-]{8,}\.[^/]+$/
+
+function hasImmutableAssetName(relativePath: string): boolean {
+  return VITE_FINGERPRINTED_ASSET.test(relativePath.split(path.sep).join('/'))
+}
+
 const MIME_TYPES: Record<string, string> = {
   '.css': 'text/css; charset=utf-8',
   '.gif': 'image/gif',
@@ -16,7 +22,6 @@ const MIME_TYPES: Record<string, string> = {
   '.jpg': 'image/jpeg',
   '.js': 'text/javascript; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
-  '.map': 'application/json; charset=utf-8',
   '.png': 'image/png',
   '.svg': 'image/svg+xml',
   '.webp': 'image/webp',
@@ -71,6 +76,8 @@ export async function readStaticAsset(webRoot: string, requestPath: string): Pro
   return {
     body: await fs.readFile(selectedFile.absolute),
     contentType: MIME_TYPES[path.extname(selectedFile.relative).toLowerCase()] ?? 'application/octet-stream',
-    cacheControl: selectedFile.relative === 'index.html' ? 'no-store' : 'public, max-age=31536000, immutable',
+    cacheControl: hasImmutableAssetName(selectedFile.relative)
+      ? 'public, max-age=31536000, immutable'
+      : 'no-store',
   }
 }

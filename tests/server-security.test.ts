@@ -1,10 +1,13 @@
 import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises'
+import { once } from 'node:events'
 import { request as httpRequest } from 'node:http'
+import { connect } from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { SessionListResponse } from '../src/core/types'
-import { startSessionHttpServer, type SessionHttpServer } from '../src/server/http-server'
+import { createSerialTaskRunner, startSessionHttpServer, type SessionHttpServer } from '../src/server/http-server'
+import { createAccessToken } from '../src/server/security'
 import { encodeSessionToken } from '../src/core/session-token'
 import { piSessionHeader } from './helpers/pi-session'
 
@@ -77,6 +80,67 @@ async function requestRawPathStatus(url: string, requestPath: string, headers: R
 }
 
 describe('production session HTTP server security', () => {
+  it('serializes expensive session-body tasks and keeps the queue usable after a failure', async () => {
+    const run = createSerialTaskRunner()
+    const events: string[] = []
+    let releaseFirst: (() => void) | undefined
+    const gate = new Promise<void>((resolve) => { releaseFirst = resolve })
+
+    const first = run(async () => {
+      events.push('first:start')
+      await gate
+      events.push('first:end')
+      throw new Error('synthetic failure')
+    })
+    const second = run(async () => {
+      events.push('second:start')
+      events.push('second:end')
+    })
+
+    await Promise.resolve()
+    expect(events).toEqual(['first:start'])
+    releaseFirst?.()
+    await expect(first).rejects.toThrow('synthetic failure')
+    await second
+    expect(events).toEqual(['first:start', 'first:end', 'second:start', 'second:end'])
+  })
+
+  it('closes half-open client connections instead of blocking shutdown indefinitely', async () => {
+    const server = await createServer()
+    const endpoint = new URL(server.url)
+    const socket = connect(Number(endpoint.port), endpoint.hostname)
+    await once(socket, 'connect')
+    socket.write(`GET /api/health HTTP/1.1\r\nHost: ${endpoint.host}\r\n`)
+    socket.on('error', () => {})
+    const socketClosed = new Promise<void>((resolve) => socket.once('close', () => resolve()))
+
+    await server.close()
+    await socketClosed
+
+    expect(socket.destroyed).toBe(true)
+  })
+
+  it('generates independent 256-bit URL-safe access tokens', () => {
+    const first = createAccessToken()
+    const second = createAccessToken()
+
+    expect(first).toHaveLength(43)
+    expect(second).toHaveLength(43)
+    expect(first).toMatch(/^[A-Za-z0-9_-]+$/)
+    expect(second).toMatch(/^[A-Za-z0-9_-]+$/)
+    expect(second).not.toBe(first)
+  })
+
+  it('rejects an incorrect same-length bearer token', async () => {
+    const server = await createServer()
+
+    const response = await fetch(`${server.url}/api/health`, {
+      headers: { Authorization: `Bearer ${'z'.repeat(server.token.length)}` },
+    })
+
+    expect(response.status).toBe(401)
+  })
+
   it('rejects API requests without the instance token', async () => {
     const server = await createServer()
 
@@ -126,7 +190,7 @@ describe('production session HTTP server security', () => {
       headers: { Authorization: `Bearer ${server.token}` },
     })
 
-    expect(response.headers.get('content-security-policy')).toBe("default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'")
+    expect(response.headers.get('content-security-policy')).toBe("default-src 'self'; base-uri 'none'; object-src 'none'; form-action 'none'; script-src 'self'; style-src 'self'; style-src-attr 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'")
     expect(response.headers.get('x-content-type-options')).toBe('nosniff')
     expect(response.headers.get('referrer-policy')).toBe('no-referrer')
     expect(response.headers.get('cache-control')).toBe('no-store')
@@ -177,6 +241,7 @@ describe('production session HTTP server security', () => {
       'invalid/missing-id.jsonl': `${JSON.stringify({ type: 'session', version: 3, timestamp, cwd: '/work/demo' })}\n`,
       'invalid/missing-timestamp.jsonl': `${JSON.stringify({ type: 'session', version: 3, id: 'missing-timestamp', cwd: '/work/demo' })}\n`,
       'invalid/wrong-version.jsonl': `${JSON.stringify({ type: 'session', version: '3', id: 'wrong-version', timestamp, cwd: '/work/demo' })}\n`,
+      'invalid/old-version.jsonl': `${JSON.stringify({ type: 'session', version: 2, id: 'old-version', timestamp, cwd: '/work/demo' })}\n`,
       'invalid/non-session.jsonl': '{"type":"message","id":"entry"}\n',
     })
 
@@ -212,17 +277,46 @@ describe('production session HTTP server security', () => {
     expect((await mirrorResponse.json() as { relativePath: string }).relativePath).toBe('archive/agent_transcript.jsonl')
   })
 
-  it('reads a listed session by its opaque file token', async () => {
+  it('reads a listed session by its opaque file token and preserves the catalog file version', async () => {
     const content = '{"type":"session","version":3,"id":"session-1","timestamp":"2026-01-01T10:00:00.000Z","cwd":"/work/demo"}\n'
     const server = await createServerWithSessions({ 'nested/session.jsonl': content })
+    const headers = { Authorization: `Bearer ${server.token}` }
+    const catalogResponse = await fetch(`${server.url}/api/sessions`, { headers })
+    const catalog = await catalogResponse.json() as { sessions: Array<{ relativePath: string; fileVersion: string }> }
+    const listed = catalog.sessions.find((session) => session.relativePath === 'nested/session.jsonl')
 
-    const response = await fetch(`${server.url}/api/sessions/${encodeSessionToken('nested/session.jsonl')}`, {
+    const response = await fetch(`${server.url}/api/sessions/${encodeSessionToken('nested/session.jsonl')}`, { headers })
+    const payload = await response.json() as { relativePath: string; fileVersion: string; content: string }
+
+    expect(catalogResponse.status).toBe(200)
+    expect(response.status).toBe(200)
+    expect(listed?.fileVersion).toBeTruthy()
+    expect(payload).toMatchObject({ relativePath: 'nested/session.jsonl', fileVersion: listed?.fileVersion, content })
+  })
+
+  it('returns a stable not-found response without exposing local filesystem paths', async () => {
+    const server = await createServer()
+    const response = await fetch(`${server.url}/api/sessions/${encodeSessionToken('missing.jsonl')}`, {
       headers: { Authorization: `Bearer ${server.token}` },
     })
-    const payload = await response.json() as { relativePath: string; content: string }
 
-    expect(response.status).toBe(200)
-    expect(payload).toMatchObject({ relativePath: 'nested/session.jsonl', content })
+    expect(response.status).toBe(404)
+    expect(await response.json()).toEqual({ error: 'Requested session file was not found.' })
+  })
+
+  it('treats an unavailable configured session root as a server failure', async () => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), 'pi-session-viewer-server-'))
+    directories.push(directory)
+    const sessionRoot = path.join(directory, 'sessions')
+    const server = await startServerAt(sessionRoot, 'f'.repeat(64))
+    await rm(sessionRoot, { recursive: true, force: true })
+
+    const response = await fetch(`${server.url}/api/sessions/${encodeSessionToken('missing.jsonl')}`, {
+      headers: { Authorization: `Bearer ${server.token}` },
+    })
+
+    expect(response.status).toBe(500)
+    expect(await response.json()).toEqual({ error: 'Unable to serve request.' })
   })
 
   it('serves a repeat read from cache and refetches after the file changes', async () => {
@@ -323,18 +417,30 @@ describe('production session HTTP server security', () => {
     expect(payload.error).toBe('Requested file is outside allowed directory.')
   })
 
-  it('serves the prebuilt SPA entrypoint from the configured web root', async () => {
+  it('serves the SPA with immutable caching only for Vite fingerprinted assets', async () => {
     const directory = await mkdtemp(path.join(os.tmpdir(), 'pi-session-viewer-server-'))
     directories.push(directory)
     const server = await startServerAt(path.join(directory, 'sessions'), 'e'.repeat(64), {
       'index.html': '<!doctype html><title>Pi Session Viewer</title>',
+      'favicon.svg': '<svg />',
+      'assets/app-deadbeef.js': 'console.log("viewer")',
+      'assets/runtime.js': 'console.log("not fingerprinted")',
     })
 
-    const response = await fetch(server.url)
+    const entrypoint = await fetch(server.url)
+    const favicon = await fetch(`${server.url}/favicon.svg`)
+    const fingerprintedAsset = await fetch(`${server.url}/assets/app-deadbeef.js`)
+    const unfingerprintedAsset = await fetch(`${server.url}/assets/runtime.js`)
 
-    expect(response.status).toBe(200)
-    expect(response.headers.get('content-type')).toContain('text/html')
-    expect(await response.text()).toContain('Pi Session Viewer')
+    expect(entrypoint.status).toBe(200)
+    expect(entrypoint.headers.get('content-type')).toContain('text/html')
+    expect(entrypoint.headers.get('cache-control')).toBe('no-store')
+    expect(await entrypoint.text()).toContain('Pi Session Viewer')
+    expect(favicon.status).toBe(200)
+    expect(favicon.headers.get('cache-control')).toBe('no-store')
+    expect(fingerprintedAsset.status).toBe(200)
+    expect(fingerprintedAsset.headers.get('cache-control')).toBe('public, max-age=31536000, immutable')
+    expect(unfingerprintedAsset.headers.get('cache-control')).toBe('no-store')
   })
 
   it('allows read-only GET requests only on the API surface', async () => {
@@ -364,11 +470,12 @@ describe('production session HTTP server security', () => {
   it('returns a client error for malformed encoded session tokens', async () => {
     const server = await createServer()
 
-    const status = await requestRawPathStatus(server.url, '/api/sessions/%', {
-      Authorization: `Bearer ${server.token}`,
-    })
-
-    expect(status).toBe(400)
+    for (const token of ['%', '!', 'a', 'YWJj=']) {
+      const status = await requestRawPathStatus(server.url, `/api/sessions/${token}`, {
+        Authorization: `Bearer ${server.token}`,
+      })
+      expect(status, token).toBe(400)
+    }
   })
 
   it('resolves subagent target preferring runnable session over transcript mirror', async () => {
@@ -376,8 +483,8 @@ describe('production session HTTP server security', () => {
     const parentPath = 'project/alpha.jsonl'
     const runnablePath = `project/alpha/${runId}/run-0/session.jsonl`
     const transcriptPath = `project/subagent-artifacts/${runId}_scout_transcript.jsonl`
-    const parentContent = '{"type":"session","id":"parent","timestamp":"2026-01-01T10:00:00.000Z","cwd":"/work"}\n'
-    const runnableContent = '{"type":"session","id":"child","timestamp":"2026-01-01T10:05:00.000Z","cwd":"/work"}\n'
+    const parentContent = piSessionHeader('parent', '2026-01-01T10:00:00.000Z', '/work') + '\n'
+    const runnableContent = piSessionHeader('child', '2026-01-01T10:05:00.000Z', '/work') + '\n'
     const transcriptContent = '{"type":"transcript","messages":[]}\n'
 
     const server = await createServerWithSessions({
@@ -396,11 +503,43 @@ describe('production session HTTP server security', () => {
     expect(payload.content).toBe(runnableContent)
   })
 
+  it('resolves a sessions-root-prefixed child when the server already serves one project directory', async () => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), 'pi-session-viewer-server-'))
+    directories.push(directory)
+    const projectRoot = path.join(directory, '--project--')
+    const runId = '11111111-2222-3333-4444-555555555555'
+    const parentPath = 'alpha.jsonl'
+    const runnablePath = `alpha/${runId}/run-0/session.jsonl`
+    const globallyRelativeTarget = `--project--/${runnablePath}`
+    const parentContent = piSessionHeader('parent', '2026-01-01T10:00:00.000Z', '/work') + '\n'
+    const runnableContent = piSessionHeader('child', '2026-01-01T10:05:00.000Z', '/work') + '\n'
+
+    for (const [relativePath, content] of Object.entries({
+      [parentPath]: parentContent,
+      [runnablePath]: runnableContent,
+    })) {
+      const filePath = path.join(projectRoot, relativePath)
+      await mkdir(path.dirname(filePath), { recursive: true })
+      await writeFile(filePath, content)
+    }
+    const server = await startServerAt(projectRoot, 'c'.repeat(64))
+
+    const response = await fetch(
+      `${server.url}/api/resolve?target=${encodeURIComponent(globallyRelativeTarget)}&parent=${encodeURIComponent(parentPath)}`,
+      { headers: { Authorization: `Bearer ${server.token}` } },
+    )
+
+    expect(response.status).toBe(200)
+    const payload = await response.json() as { relativePath: string; content: string }
+    expect(payload.relativePath).toBe(runnablePath)
+    expect(payload.content).toBe(runnableContent)
+  })
+
   it('returns 422 with subagent-transcript-only when only a transcript mirror exists', async () => {
     const runId = '11111111-2222-3333-4444-555555555555'
     const parentPath = 'project/alpha.jsonl'
     const transcriptPath = `project/subagent-artifacts/${runId}_scout_transcript.jsonl`
-    const parentContent = '{"type":"session","id":"parent","timestamp":"2026-01-01T10:00:00.000Z","cwd":"/work"}\n'
+    const parentContent = piSessionHeader('parent', '2026-01-01T10:00:00.000Z', '/work') + '\n'
     const transcriptContent = '{"type":"transcript","messages":[]}\n'
 
     const server = await createServerWithSessions({

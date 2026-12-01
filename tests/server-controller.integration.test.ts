@@ -22,26 +22,29 @@ describe('session viewer server integration', () => {
     await mkdir(webRoot, { recursive: true })
     await writeFile(path.join(webRoot, 'index.html'), '<!doctype html><title>viewer</title>')
     const controller = createServerController({
-      sessionRoot,
       webRoot,
       version: '0.1.0',
       openBrowser: () => { throw new Error('browser unavailable') },
     })
     controllers.push(controller)
 
-    const panel = await controller.start()
-    const response = await fetch(`${panel.url.split('/#', 1)[0]}/api/health`, {
-      headers: { Authorization: `Bearer ${panel.token}` },
+    const panel = await controller.start(sessionRoot)
+    const panelUrl = new URL(panel.url)
+    const token = new URLSearchParams(panelUrl.hash.slice(1)).get('token')
+    if (!token) throw new Error('Viewer URL is missing its access token')
+    const response = await fetch(`${panelUrl.origin}/api/health`, {
+      headers: { Authorization: `Bearer ${token}` },
     })
 
-    expect(panel.host).toBe('127.0.0.1')
-    expect(panel.port).toBeGreaterThan(0)
+    expect(panelUrl.hostname).toBe('127.0.0.1')
+    expect(Number(panelUrl.port)).toBeGreaterThan(0)
+    expect(token).toHaveLength(43)
     expect(response.status).toBe(200)
     expect(await response.json()).toEqual({ status: 'ok', version: '0.1.0' })
 
     await controller.stop()
-    await expect(fetch(`${panel.url.split('/#', 1)[0]}/api/health`, {
-      headers: { Authorization: `Bearer ${panel.token}` },
+    await expect(fetch(`${panelUrl.origin}/api/health`, {
+      headers: { Authorization: `Bearer ${token}` },
     })).rejects.toThrow()
   })
 })

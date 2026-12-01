@@ -30,7 +30,7 @@ export function IconButton({
       title={title}
       aria-label={label}
     >
-      <Icon size={iconSize} className={iconClassName} aria-hidden={true} />
+      <Icon size={iconSize} {...(iconClassName !== undefined ? { className: iconClassName } : {})} aria-hidden={true} />
     </button>
   )
 }

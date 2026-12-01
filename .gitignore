@@ -12,7 +12,6 @@ coverage/
 .vite/
 .cache/
 .npm/
-.eslintcache
 
 # Local environment and secrets (keep shareable examples)
 .env
@@ -25,6 +24,7 @@ coverage/
 tmp/
 temp/
 .tmp/
+.pi-session-viewer.lock
 logs/
 *.log
 *.pid

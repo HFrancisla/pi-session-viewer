@@ -11,7 +11,7 @@ import {
 describe('tool-provenance', () => {
   describe('formatDisplayPath', () => {
     it('normalizes Linux home directory to ~', () => {
-      expect(formatDisplayPath('/home/hzf/.pi/agent/extensions/pi-lens/index.ts'))
+      expect(formatDisplayPath('/home/alice/.pi/agent/extensions/pi-lens/index.ts'))
         .toBe('~/.pi/agent/extensions/pi-lens/index.ts')
     })
 
@@ -66,7 +66,7 @@ describe('tool-provenance', () => {
       const res = resolveToolProvenance({
         name: 'module_report',
         sourceInfo: {
-          path: '/home/hzf/.pi/agent/extensions/pi-lens/index.ts',
+          path: '/home/alice/.pi/agent/extensions/pi-lens/index.ts',
           source: 'local',
         },
       })
@@ -74,7 +74,7 @@ describe('tool-provenance', () => {
       expect(res.isBuiltin).toBe(false)
       expect(res.extensionName).toBe('pi-lens')
       expect(res.displayPath).toBe('~/.pi/agent/extensions/pi-lens/index.ts')
-      expect(res.rawPath).toBe('/home/hzf/.pi/agent/extensions/pi-lens/index.ts')
+      expect(res.rawPath).toBe('/home/alice/.pi/agent/extensions/pi-lens/index.ts')
     })
 
     it('resolves extension tool from node_modules package', () => {
@@ -113,11 +113,11 @@ describe('tool-provenance', () => {
       const res = resolveToolProvenance({
         name: 'read',
         sourceInfo: {
-          path: '/home/hzf/.pi/agent/npm/node_modules/pi-claude-code-ui/extensions/index.ts',
+          path: '/home/alice/.pi/agent/npm/node_modules/pi-claude-code-ui/extensions/index.ts',
           source: 'npm:pi-claude-code-ui',
           scope: 'user',
           origin: 'package',
-          baseDir: '/home/hzf/.pi/agent/npm/node_modules/pi-claude-code-ui',
+          baseDir: '/home/alice/.pi/agent/npm/node_modules/pi-claude-code-ui',
         },
       })
       expect(res.kind).toBe('extension')
@@ -130,7 +130,7 @@ describe('tool-provenance', () => {
       const res = resolveToolProvenance({
         name: 'grep',
         sourceInfo: {
-          path: '/home/hzf/.pi/agent/extensions/fff/index.ts',
+          path: '/home/alice/.pi/agent/extensions/fff/index.ts',
           source: 'local',
         },
       })
@@ -179,7 +179,7 @@ describe('tool-provenance', () => {
     it('returns extension name for extension tools', () => {
       const prov = resolveToolProvenance({
         name: 'module_report',
-        sourceInfo: { path: '/home/hzf/.pi/agent/extensions/pi-lens/index.ts' },
+        sourceInfo: { path: '/home/alice/.pi/agent/extensions/pi-lens/index.ts' },
       })
       expect(getToolProvenanceLabel(prov, zhLocale)).toBe('pi-lens')
       expect(getToolProvenanceLabel(prov, enLocale)).toBe('pi-lens')
@@ -213,9 +213,9 @@ describe('tool-provenance', () => {
         description: 'Read a file',
         parameters: { type: 'object', properties: { path: { type: 'string' } } },
       })
-      expect((sanitized as any).sourceInfo).toBeUndefined()
-      expect((sanitized as any).promptGuidelines).toBeUndefined()
-      expect((sanitized as any).extraField).toBeUndefined()
+      expect(sanitized.sourceInfo).toBeUndefined()
+      expect(sanitized.promptGuidelines).toBeUndefined()
+      expect(sanitized.extraField).toBeUndefined()
     })
 
     it('omits description and parameters if undefined', () => {

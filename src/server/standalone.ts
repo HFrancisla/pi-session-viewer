@@ -1,20 +1,19 @@
-import { randomBytes } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
-import packageManifest from '../../package.json'
-import { configuredSessionRoot } from './session-discovery'
+import { version as packageVersion } from '../../package.json'
+import { resolveStandaloneSessionRoot } from './standalone-config'
 import { startSessionHttpServer } from './http-server'
+import { createAccessToken } from './security'
+import { parseServerPort } from './runtime-config'
 
-const host = '127.0.0.1'
-const port = Number.parseInt(process.env.PORT ?? '0', 10)
-const token = process.env.PI_SESSION_VIEWER_TOKEN ?? randomBytes(32).toString('base64url')
+const port = parseServerPort(process.env.PORT, 0)
+const token = createAccessToken()
 const webRoot = fileURLToPath(new URL('../web/', import.meta.url))
 const server = await startSessionHttpServer({
-  sessionRoot: configuredSessionRoot(),
+  sessionRoot: await resolveStandaloneSessionRoot(),
   webRoot,
   token,
-  host,
   port,
-  version: packageManifest.version,
+  version: packageVersion,
   currentCwd: process.cwd(),
 })
 

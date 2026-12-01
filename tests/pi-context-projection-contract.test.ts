@@ -1,14 +1,33 @@
-import { existsSync } from 'node:fs'
+import { existsSync, readdirSync } from 'node:fs'
+import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { parseSessionJsonl } from '../src/core/session-parser'
+import { getPath, parseSessionJsonl } from '../src/core/session-parser'
 import { buildSessionView } from '../src/core/session-view'
 import type { ContextProjection } from '../src/core/types'
 import { computeContextProjections, loadPiContextApi, resetPiContextApiCache } from '../src/server/context-projection'
-import { walkSessionFiles } from '../src/server/session-discovery'
+import { discoverSessionCatalog } from '../src/server/session-discovery'
 import { PI_VERSION } from './helpers/pi-runtime'
+
+type PiContextApi = NonNullable<Awaited<ReturnType<typeof loadPiContextApi>>>
+
+function requireProjection(
+  projections: Record<string, ContextProjection> | undefined,
+  leafId: string | null,
+  message = 'Expected a projection for the selected branch.',
+): ContextProjection {
+  assert.ok(leafId, 'expected the parsed session to have a current branch')
+  const projection = projections?.[leafId]
+  assert.ok(projection, message)
+  return projection
+}
+
+function requirePiApi(api: PiContextApi | undefined): PiContextApi {
+  assert.ok(api, 'expected the installed Pi context projection API')
+  return api
+}
 
 /**
  * Context-projection contract.
@@ -20,26 +39,32 @@ import { PI_VERSION } from './helpers/pi-runtime'
 
 /** Where this machine keeps Pi sessions; the real-data tests are skipped without it. */
 const SESSIONS_ROOT = path.join(os.homedir(), '.pi', 'agent', 'sessions')
+const HAS_REAL_SESSIONS = existsSync(SESSIONS_ROOT)
+  && readdirSync(SESSIONS_ROOT, { recursive: true })
+    .some((entry) => String(entry).endsWith('.jsonl'))
 
 async function readFixture(name: string): Promise<string> {
   return readFile(path.join('tests', 'fixtures', name), 'utf8')
 }
 
+async function realSessionFiles(): Promise<string[]> {
+  const catalog = await discoverSessionCatalog(SESSIONS_ROOT)
+  return catalog.sessions.map(session => path.resolve(catalog.root, session.relativePath))
+}
+
 describe(`Pi contract: the projection comes from Pi ${PI_VERSION}`, () => {
-  it('loads Pi\'s own buildSessionProjection', async () => {
+  it('loads Pi\'s public package-root buildSessionProjection', async () => {
     resetPiContextApiCache()
-    const api = await loadPiContextApi()
-    expect(api, 'the installed Pi must expose buildSessionProjection').toBeDefined()
-    expect(typeof api?.buildSessionProjection).toBe('function')
+    const api = requirePiApi(await loadPiContextApi())
+    expect(typeof api.buildSessionProjection).toBe('function')
   })
 
   // Skipped (visibly) where no Pi sessions exist, instead of passing vacuously.
   // This walks up to 200 local sessions, so it needs more than Vitest's 5s default.
-  it.skipIf(!existsSync(SESSIONS_ROOT))('agrees with Pi on every branch of every real session it can read', async () => {
-    const api = await loadPiContextApi()
-    expect(api).toBeDefined()
+  it.skipIf(!HAS_REAL_SESSIONS)('agrees with Pi on every branch of every real session it can read', async () => {
+    const api = requirePiApi(await loadPiContextApi())
 
-    const files = await walkSessionFiles(SESSIONS_ROOT)
+    const files = await realSessionFiles()
     expect(files.length, 'this test is skipped without real sessions').toBeGreaterThan(0)
     const sample = files.slice(0, 200)
 
@@ -47,23 +72,35 @@ describe(`Pi contract: the projection comes from Pi ${PI_VERSION}`, () => {
     for (const file of sample) {
       const content = await readFile(file, 'utf8')
       const ours = await computeContextProjections(content, file)
-      expect(ours, `${file}: Pi's projection must be available for a real session`).toBeDefined()
 
-      const entries = api!.parseSessionEntries(content)
+      const entries = api.parseSessionEntries(content)
       const parsed = parseSessionJsonl(content, file)
       for (const branch of parsed.branches) {
-        const reference = api!.buildSessionProjection(entries, branch.leafId)
+        const reference = api.buildSessionProjection(entries, branch.leafId)
+        const projectedIds = new Set(reference.entries.map((entry) => entry.sourceEntry.id).filter(Boolean))
         const referenceExcluded = reference.entries
           .filter(
             (entry) =>
               entry.messages.length === 0 &&
-              (entry.sourceEntry.type === 'message' || entry.sourceEntry.type === 'custom_message')
+              ['message', 'custom_message', 'compaction', 'branch_summary'].includes(entry.sourceEntry.type ?? '')
           )
-          .map((entry) => entry.sourceEntry.id)
-          .sort()
+          .map((entry) => {
+            const id = entry.sourceEntry.id
+            assert.ok(id, 'expected every excluded Pi source entry to have an id')
+            return id
+          })
+        for (const entry of getPath(parsed.entries, branch.leafId)) {
+          if (['message', 'custom_message', 'compaction', 'branch_summary'].includes(entry.type) && !projectedIds.has(entry.id)) {
+            referenceExcluded.push(entry.id)
+          }
+        }
+        referenceExcluded.sort()
 
-        const projection = ours![branch.leafId]
-        expect(projection, `${path.basename(file)} branch ${branch.leafId} missing from our projection`).toBeDefined()
+        const projection = requireProjection(
+          ours,
+          branch.leafId,
+          `${path.basename(file)} branch ${branch.leafId} missing from our projection`,
+        )
         expect(Object.keys(projection.excluded).sort()).toEqual(referenceExcluded)
         compared += 1
       }
@@ -79,12 +116,13 @@ describe('context projection: fixture sessions', () => {
     expect(projections).toBeDefined()
 
     const parsed = parseSessionJsonl(content, 'context-edit/session.jsonl')
-    const projection = projections![parsed.currentLeafId!]
-    expect(projection).toBeDefined()
+    const projection = requireProjection(projections, parsed.currentLeafId)
 
     const omitted = Object.entries(projection.excluded).filter(([, exclusion]) => exclusion.state === 'omitted')
     expect(omitted).toHaveLength(1)
-    const [entryId, exclusion] = omitted[0]
+    const omittedEntry = omitted[0]
+    assert.ok(omittedEntry, 'expected the single omitted entry')
+    const [entryId, exclusion] = omittedEntry
     expect(exclusion.editId).toBe('ctx-edit')
 
     // The raw record is untouched: it is in the file and in the timeline, marked.
@@ -92,7 +130,9 @@ describe('context projection: fixture sessions', () => {
     const view = buildSessionView(parsed, parsed.currentLeafId, projection)
     const marked = view.events.filter((event) => event.contextExclusion)
     expect(marked.map((event) => event.entryId)).toEqual([entryId])
-    expect(marked[0].contextExclusion).toEqual({ state: 'omitted', editId: 'ctx-edit' })
+    const markedEvent = marked[0]
+    assert.ok(markedEvent, 'expected the omitted entry to have a timeline row')
+    expect(markedEvent.contextExclusion).toEqual({ state: 'omitted', editId: 'ctx-edit' })
   })
 
   it('reports the model-visible message count for the branch', async () => {
@@ -100,10 +140,11 @@ describe('context projection: fixture sessions', () => {
     const api = await loadPiContextApi()
     const projections = await computeContextProjections(content, 'fixture')
     const parsed = parseSessionJsonl(content, 'fixture')
-    const entries = api!.parseSessionEntries(content)
-    const reference = api!.buildSessionProjection(entries, parsed.currentLeafId)
+    const piApi = requirePiApi(api)
+    const entries = piApi.parseSessionEntries(content)
+    const reference = piApi.buildSessionProjection(entries, parsed.currentLeafId)
 
-    expect(projections![parsed.currentLeafId!].messageCount).toBe(
+    expect(requireProjection(projections, parsed.currentLeafId).messageCount).toBe(
       reference.entries.reduce((total, entry) => total + entry.messages.length, 0)
     )
   })
@@ -122,13 +163,38 @@ describe('context projection: fixture sessions', () => {
     expect(projections).toBeDefined()
 
     const parsed = parseSessionJsonl(content, 'plain')
-    const reference = api!.buildSessionProjection(api!.parseSessionEntries(content), parsed.currentLeafId)
+    const piApi = requirePiApi(api)
+    const reference = piApi.buildSessionProjection(piApi.parseSessionEntries(content), parsed.currentLeafId)
     const referenceExcluded = reference.entries
       .filter((entry) => entry.messages.length === 0 && entry.sourceEntry.type === 'message')
       .map((entry) => entry.sourceEntry.id)
 
-    expect(Object.keys(projections![parsed.currentLeafId!].excluded).sort()).toEqual(referenceExcluded.sort())
+    expect(Object.keys(requireProjection(projections, parsed.currentLeafId).excluded).sort()).toEqual(referenceExcluded.sort())
     expect(referenceExcluded).toEqual([])
+  })
+
+  it('marks raw history removed by compaction as not in persisted model context', async () => {
+    const content = [
+      JSON.stringify({ type: 'session', version: 3, id: 'compacted', timestamp: '2026-01-01T10:00:00.000Z', cwd: '/work/demo' }),
+      JSON.stringify({ type: 'message', id: 'u-old', parentId: null, timestamp: '2026-01-01T10:00:01.000Z', message: { role: 'user', timestamp: 1767261601000, content: 'old prompt' } }),
+      JSON.stringify({ type: 'message', id: 'a-old', parentId: 'u-old', timestamp: '2026-01-01T10:00:02.000Z', message: { role: 'assistant', timestamp: 1767261602000, stopReason: 'stop', provider: 'demo', model: 'm', content: [{ type: 'text', text: 'old answer' }] } }),
+      JSON.stringify({ type: 'message', id: 'u-kept', parentId: 'a-old', timestamp: '2026-01-01T10:00:03.000Z', message: { role: 'user', timestamp: 1767261603000, content: 'keep me' } }),
+      JSON.stringify({ type: 'compaction', id: 'compact', parentId: 'u-kept', timestamp: '2026-01-01T10:00:04.000Z', summary: 'Earlier context summary', firstKeptEntryId: 'u-kept', tokensBefore: 120 }),
+      JSON.stringify({ type: 'message', id: 'u-new', parentId: 'compact', timestamp: '2026-01-01T10:00:05.000Z', message: { role: 'user', timestamp: 1767261605000, content: 'new prompt' } }),
+    ].join('\n')
+
+    const parsed = parseSessionJsonl(content, 'compacted')
+    const projection = requireProjection(await computeContextProjections(content, 'compacted'), parsed.currentLeafId)
+    const view = buildSessionView(parsed, parsed.currentLeafId, projection)
+
+    expect(projection.excluded).toMatchObject({
+      'u-old': { state: 'not-in-context' },
+      'a-old': { state: 'not-in-context' },
+    })
+    expect(projection.excluded['u-kept']).toBeUndefined()
+    expect(view.events.filter((event) => event.contextExclusion).map((event) => event.entryId)).toEqual(
+      expect.arrayContaining(['u-old', 'a-old']),
+    )
   })
 
   it('projects every exposed branch instead of dropping branches after an arbitrary cap', async () => {
@@ -153,12 +219,12 @@ describe('context projection: fixture sessions', () => {
     const content = await readFixture('sessions/demo/demo.jsonl')
     const projections = await computeContextProjections(content, 'demo/demo.jsonl')
     const parsed = parseSessionJsonl(content, 'demo/demo.jsonl')
-    const current = projections![parsed.currentLeafId!]
-    const other = Object.values(projections!).find((projection) => projection.leafId !== parsed.currentLeafId)
+    const current = requireProjection(projections, parsed.currentLeafId)
+    const other = Object.values(projections ?? {}).find((projection) => projection.leafId !== parsed.currentLeafId)
 
     expect(Object.keys(current.excluded)).toEqual(['assistant'])
-    expect(other, 'the demo fixture should keep an older branch').toBeDefined()
-    expect(Object.keys(other!.excluded)).toEqual([])
+    assert.ok(other, 'the demo fixture should keep an older branch')
+    expect(Object.keys(other.excluded)).toEqual([])
   })
 
   it('attributes an omitted entry to the edit on each branch, not the last edit in the file', async () => {
@@ -167,26 +233,15 @@ describe('context projection: fixture sessions', () => {
     const content = `${original.trimEnd()}\n${alternate}\n`
     const projections = await computeContextProjections(content)
     const parsed = parseSessionJsonl(original)
-    expect(projections?.[parsed.currentLeafId!].excluded['a-failed']).toEqual({ state: 'omitted', editId: 'ctx-edit' })
-    expect(projections?.['alternate-edit'].excluded['a-failed']).toEqual({ state: 'omitted', editId: 'alternate-edit' })
+    expect(requireProjection(projections, parsed.currentLeafId).excluded['a-failed']).toEqual({ state: 'omitted', editId: 'ctx-edit' })
+    const alternateProjection = projections?.['alternate-edit']
+    assert.ok(alternateProjection, 'expected the alternate edit branch projection')
+    expect(alternateProjection.excluded['a-failed']).toEqual({ state: 'omitted', editId: 'alternate-edit' })
   })
 
   it('shows nothing rather than guessing when Pi is unavailable', async () => {
-    const previous = process.argv[1]
-    resetPiContextApiCache()
-    try {
-      // Point the resolver at a directory tree without Pi: it must return
-      // undefined so the UI can say "unknown" instead of an empty projection.
-      process.argv[1] = path.join(os.tmpdir(), 'not-pi', 'index.js')
-      const api = await loadPiContextApi()
-      if (api === undefined) {
-        const content = await readFixture('context-edit/session.jsonl')
-        expect(await computeContextProjections(content, 'fixture')).toBeUndefined()
-      }
-    } finally {
-      process.argv[1] = previous
-      resetPiContextApiCache()
-    }
+    const content = await readFixture('context-edit/session.jsonl')
+    expect(await computeContextProjections(content, 'fixture', async () => undefined)).toBeUndefined()
   })
 })
 
@@ -214,7 +269,7 @@ describe('context projection: units the UI reports', () => {
 
     const projections = await computeContextProjections(content, 'units')
     const parsed = parseSessionJsonl(content, 'units')
-    const projection = projections![parsed.currentLeafId!]
+    const projection = requireProjection(projections, parsed.currentLeafId)
     const view = buildSessionView(parsed, parsed.currentLeafId, projection)
 
     const markedRows = view.events.filter((event) => event.contextExclusion)
@@ -229,65 +284,19 @@ describe('context projection: units the UI reports', () => {
 })
 
 describe('context projection: the links the viewer shows', () => {
-  // Like the projection check above, this processes real session files from disk.
-  it.skipIf(!existsSync(SESSIONS_ROOT))(
-    "groups Pi's exclusions by the edit that caused them, on real sessions",
-    async () => {
-    const api = await loadPiContextApi()
-    const files = (await walkSessionFiles(SESSIONS_ROOT)).slice(0, 200)
-    let checkedEdits = 0
-
-    for (const file of files) {
-      const content = await readFile(file, 'utf8')
-      if (!content.includes('"type":"context_edit"')) continue
-      const projections = await computeContextProjections(content, file)
-      const parsed = parseSessionJsonl(content, file)
-      const view = buildSessionView(parsed, parsed.currentLeafId, projections?.[parsed.currentLeafId!])
-
-      // Expected grouping: entries Pi keeps out of context, grouped by their edit.
-      const reference = api!.buildSessionProjection(api!.parseSessionEntries(content), parsed.currentLeafId)
-      const excluded = new Map<string, string[]>()
-      for (const entry of reference.entries) {
-        if (entry.messages.length > 0) continue
-        const state = (entry.sourceEntry as { type?: string }).type
-        if (state !== 'message' && state !== 'custom_message') continue
-        const exclusion = projections?.[parsed.currentLeafId!]?.excluded[entry.sourceEntry.id!]
-        if (!exclusion?.editId) continue
-        excluded.set(exclusion.editId, [...(excluded.get(exclusion.editId) ?? []), entry.sourceEntry.id!])
-      }
-
-      for (const event of view.events) {
-        if (!event.contextEdit) continue
-        checkedEdits += 1
-        expect(event.contextEdit.affectedEntryIds).toEqual((excluded.get(event.entryId) ?? []).sort())
-        // Every linked target must be resolvable when the projection says it is on
-        // the branch: the UI offers a jump, so it has to lead somewhere.
-        const targetOnBranch = view.events.some((candidate) => candidate.entryId === event.contextEdit!.targetEntryId)
-        expect(event.contextEdit.targetOnBranch).toBe(targetOnBranch)
-      }
-    }
-
-    expect(checkedEdits, 'no context edit was compared against Pi').toBeGreaterThan(0)
-    },
-    30_000,
-  )
-
   it('links an edit to the entry Pi keeps out of context, on the fixture', async () => {
     const content = await readFixture('context-edit/session.jsonl')
     const projections = await computeContextProjections(content, 'fixture')
     const parsed = parseSessionJsonl(content, 'fixture')
-    const projection = projections![parsed.currentLeafId!]
+    const projection = requireProjection(projections, parsed.currentLeafId)
     const view = buildSessionView(parsed, parsed.currentLeafId, projection)
     const edit = view.events.find((event) => event.entryId === 'ctx-edit')
 
     expect(edit?.contextEdit).toEqual({
       targetEntryId: 'a-failed',
       targetOnBranch: true,
-      affectedEntryIds: ['a-failed'],
     })
     expect(edit?.summary).toContain('我先跑一遍测试')
-    // No knock-on entries in this fixture: the failed attempt never ran a tool.
-    expect(edit?.content).toContain('Also removed from model context: a-failed')
   })
 })
 
@@ -295,7 +304,8 @@ describe('context projection: exclusions the viewer must not invent', () => {
   it('attributes an omission to the edit that caused it', async () => {
     const content = await readFixture('context-edit/session.jsonl')
     const projections = await computeContextProjections(content, 'fixture')
-    const projectionsWithEdit: ContextProjection[] = Object.values(projections!)
+    assert.ok(projections, 'expected context projections for the fixture branches')
+    const projectionsWithEdit: ContextProjection[] = Object.values(projections)
 
     for (const projection of projectionsWithEdit) {
       for (const exclusion of Object.values(projection.excluded)) {

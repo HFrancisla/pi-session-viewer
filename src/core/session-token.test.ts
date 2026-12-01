@@ -18,4 +18,10 @@ describe('session-token', () => {
       expect(decodeSessionToken(token)).toBe(p)
     }
   })
+
+  it('rejects malformed or non-canonical base64url tokens', () => {
+    for (const token of ['', '!', 'a', 'YWJj=', '8A']) {
+      expect(() => decodeSessionToken(token), token).toThrow('Invalid session token.')
+    }
+  })
 })

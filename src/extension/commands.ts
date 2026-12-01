@@ -1,4 +1,4 @@
-import type { ExtensionAPI, ExtensionCommandContext } from '@earendil-works/pi-coding-agent'
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionUIContext } from '@earendil-works/pi-coding-agent'
 import type { ServerController } from './server-controller'
 
 const SESSION_VIEWER_COMMAND = 'session-viewer'
@@ -9,33 +9,41 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-function showViewerAddress(ctx: ExtensionCommandContext, url: string): void {
-  const theme = ctx.ui.theme
-  ctx.ui.setWidget(SESSION_VIEWER_WIDGET, [
+function viewerAddressLines(ui: ExtensionUIContext, url: string): string[] {
+  const theme = ui.theme
+  return [
     [
       theme.fg('accent', '◆ Session Viewer'),
       theme.fg('warning', url),
       theme.fg('muted', '· /session-viewer hide'),
     ].join('  '),
-  ], { placement: 'aboveEditor' })
+  ]
 }
 
-function hideViewerAddress(ctx: ExtensionCommandContext): void {
-  ctx.ui.setWidget(SESSION_VIEWER_WIDGET, undefined)
+function showViewerAddress(ui: ExtensionUIContext, url: string): void {
+  ui.setWidget(SESSION_VIEWER_WIDGET, viewerAddressLines(ui, url), { placement: 'aboveEditor' })
 }
 
 export function registerSessionViewerCommand(
   pi: Pick<ExtensionAPI, 'registerCommand'>,
   controller: ServerController,
 ): void {
+  const showAddress = (ctx: ExtensionCommandContext, url: string): void => {
+    showViewerAddress(ctx.ui, url)
+  }
+
+  const hideAddress = (ctx: ExtensionCommandContext): void => {
+    ctx.ui.setWidget(SESSION_VIEWER_WIDGET, undefined)
+  }
+
   pi.registerCommand(SESSION_VIEWER_COMMAND, {
     description: 'Start, stop, show, or hide the local Pi session viewer panel address (defaults to on)',
     handler: async (args: string, ctx: ExtensionCommandContext) => {
       const command = (args ?? '').trim().toLowerCase()
       if (command === 'on' || command === '') {
         try {
-          const panel = await controller.start(ctx.cwd, ctx.sessionManager.getSessionDir())
-          showViewerAddress(ctx, panel.url)
+          const panel = await controller.start(ctx.sessionManager.getSessionDir(), ctx.cwd)
+          showAddress(ctx, panel.url)
         } catch (error) {
           ctx.ui.notify(`Failed to start viewer: ${errorMessage(error)}`, 'error')
         }
@@ -45,7 +53,7 @@ export function registerSessionViewerCommand(
       if (command === 'off') {
         try {
           await controller.stop()
-          hideViewerAddress(ctx)
+          hideAddress(ctx)
         } catch (error) {
           ctx.ui.notify(`Failed to stop viewer: ${errorMessage(error)}`, 'error')
         }
@@ -53,7 +61,7 @@ export function registerSessionViewerCommand(
       }
 
       if (command === 'hide') {
-        hideViewerAddress(ctx)
+        hideAddress(ctx)
         return
       }
 
@@ -63,7 +71,7 @@ export function registerSessionViewerCommand(
           ctx.ui.notify('Viewer is not running. Run /session-viewer on first.', 'warning')
           return
         }
-        showViewerAddress(ctx, panel.url)
+        showAddress(ctx, panel.url)
         return
       }
 

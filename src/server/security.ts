@@ -1,4 +1,11 @@
+import { randomBytes, timingSafeEqual } from 'node:crypto'
 import type { IncomingMessage } from 'node:http'
+
+export const LOOPBACK_HOST = '127.0.0.1'
+
+export function createAccessToken(): string {
+  return randomBytes(32).toString('base64url')
+}
 
 function hostnameFromHeader(value: string | undefined): string | undefined {
   if (!value) return undefined
@@ -12,7 +19,7 @@ function hostnameFromHeader(value: string | undefined): string | undefined {
 
 export function isAllowedHost(value: string | undefined): boolean {
   const hostname = hostnameFromHeader(value)
-  return hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '::1'
+  return hostname === LOOPBACK_HOST || hostname === 'localhost' || hostname === '::1'
 }
 
 export function isAllowedOrigin(request: IncomingMessage): boolean {
@@ -31,5 +38,9 @@ export function isAllowedOrigin(request: IncomingMessage): boolean {
 
 export function hasValidBearerToken(request: IncomingMessage, expectedToken: string): boolean {
   const authorization = request.headers.authorization
-  return authorization === `Bearer ${expectedToken}`
+  if (!authorization) return false
+
+  const received = Buffer.from(authorization, 'utf8')
+  const expected = Buffer.from('Bearer ' + expectedToken, 'utf8')
+  return received.length === expected.length && timingSafeEqual(received, expected)
 }

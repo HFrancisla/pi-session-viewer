@@ -5,6 +5,8 @@ import { promisify } from 'node:util'
 import path from 'node:path'
 import os from 'node:os'
 import { chromium } from '@playwright/test'
+import { createCodingTools } from '@earendil-works/pi-coding-agent'
+import { terminateChild, waitForStdoutLine } from './child-process.mjs'
 
 const run = promisify(execFile)
 const projectRoot = process.cwd()
@@ -14,16 +16,47 @@ const projectDir = path.join(sessionDir, 'ecommerce-api')
 
 await mkdir(projectDir, { recursive: true })
 
+const currentTools = new Map(createCodingTools(projectRoot).map(tool => [tool.name, tool]))
+const previewToolDeclarations = ['bash', 'read', 'write'].map(name => {
+  const tool = currentTools.get(name)
+  if (!tool) throw new Error(`Pi does not expose the expected built-in tool: ${name}`)
+  return { name: tool.name, description: tool.description, parameters: tool.parameters }
+})
+previewToolDeclarations.push({
+  name: 'pg_inspect',
+  description: 'Inspect PostgreSQL query execution plans',
+  parameters: { type: 'object', properties: { query: { type: 'string' } } },
+})
+const promptEntry = JSON.stringify({
+  type: 'message',
+  id: 'prompt-1',
+  parentId: 'user-1',
+  timestamp: '2026-03-15T14:20:01.050Z',
+  message: {
+    role: 'system',
+    timestamp: 1773584401050,
+    content: 'You are a coding assistant.',
+    sections: {
+      rules: 'Follow test-driven development (TDD)\nEnsure database connections and transactions are safely released',
+      project_context: 'Use Vitest for unit tests. Run pgbench for load tests before and after changes.',
+      skills: 'sql-optimization',
+      addendum: 'Always verify database connection metrics after patching.',
+    },
+    toolsAdded: previewToolDeclarations,
+  },
+})
+
 const session1Jsonl = `{"type":"session","version":3,"id":"ecommerce-perf-session","timestamp":"2026-03-15T14:20:00.000Z","cwd":"/work/ecommerce-api"}
 {"type":"model_change","id":"model-1","parentId":null,"timestamp":"2026-03-15T14:20:00.100Z","provider":"anthropic","modelId":"claude-3-7-sonnet"}
 {"type":"session_info","id":"info-1","parentId":"model-1","timestamp":"2026-03-15T14:20:00.150Z","name":"Profile query latency and fix connection leak"}
 {"type":"message","id":"user-1","parentId":"info-1","timestamp":"2026-03-15T14:20:01.000Z","message":{"role":"user","timestamp":1773584401000,"content":"The checkout endpoint is experiencing query spikes under load. Can you profile the database queries and fix any connection pool leaks in the transaction runner?"}}
-{"type": "message", "id": "prompt-1", "parentId": "user-1", "timestamp": "2026-03-15T14:20:01.050Z", "message": {"role": "system", "timestamp": 1773584401050, "content": "You are a coding assistant.", "sections": {"rules": "Follow test-driven development (TDD)\\nEnsure database connections and transactions are safely released", "project_context": "Use Vitest for unit tests. Run pgbench for load tests before and after changes.", "skills": "sql-optimization", "addendum": "Always verify database connection metrics after patching."}, "toolsAdded": [{"name": "bash", "description": "Execute commands in a terminal", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}}, {"name": "read_file", "description": "Read contents of a project file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}, {"name": "write_file", "description": "Write contents to a project file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}}}, {"name": "pg_inspect", "description": "Inspect PostgreSQL query execution plans", "parameters": {"type": "object", "properties": {"query": {"type": "string"}}}}]}}
-{"type":"message","id":"asst-1","parentId":"prompt-1","timestamp":"2026-03-15T14:20:02.000Z","message":{"role":"assistant","timestamp":1773584402000,"provider":"anthropic","model":"claude-3-7-sonnet","content":[{"type":"thinking","thinking":"I should first check the transaction error handler in src/db/pool.ts and run the checkout load benchmark to capture baseline latency."},{"type":"text","text":"I'll run the checkout benchmark and inspect the transaction handling in src/db/pool.ts."},{"type":"toolCall","id":"call-bench","name":"bash","arguments":{"command":"npm run bench:checkout"}},{"type":"toolCall","id":"call-read","name":"read_file","arguments":{"path":"src/db/pool.ts"}}]}}
-{"type":"message","id":"res-read","parentId":"asst-1","timestamp":"2026-03-15T14:20:03.200Z","message":{"role":"toolResult","timestamp":1773584403200,"toolCallId":"call-read","toolName":"read_file","isError":false,"content":[{"type":"text","text":"// pool.ts\\nexport async function withTransaction(fn) {\\n  const client = await pool.connect();\\n  try {\\n    await client.query('BEGIN');\\n    const res = await fn(client);\\n    await client.query('COMMIT');\\n    return res;\\n  } catch (err) {\\n    await client.query('ROLLBACK');\\n    throw err; // Bug: missing client.release() in error catch block!\\n  }\\n}"}]}}
+${promptEntry}
+{"type":"message","id":"asst-1","parentId":"prompt-1","timestamp":"2026-03-15T14:20:02.000Z","message":{"role":"assistant","timestamp":1773584402000,"provider":"anthropic","model":"claude-3-7-sonnet","content":[{"type":"thinking","thinking":"I should first check the transaction error handler in src/db/pool.ts and run the checkout load benchmark to capture baseline latency."},{"type":"text","text":"I'll run the checkout benchmark and inspect the transaction handling in src/db/pool.ts."},{"type":"toolCall","id":"call-bench","name":"bash","arguments":{"command":"npm run bench:checkout"}},{"type":"toolCall","id":"call-read","name":"read","arguments":{"path":"src/db/pool.ts"}}]}}
+{"type":"custom","id":"observation-1","parentId":"asst-1","timestamp":"2026-03-15T14:20:02.100Z","customType":"pi-session-viewer.observation","data":{"schemaVersion":2,"anchorEntryId":"prompt-1","assistantEntryId":"asst-1","system":{"kind":"native"},"tools":{"kind":"native"},"toolSources":[{"name":"bash","sourceInfo":{"source":"builtin","path":"builtin:bash"}},{"name":"read","sourceInfo":{"source":"builtin","path":"builtin:read"}},{"name":"write","sourceInfo":{"source":"builtin","path":"builtin:write"}},{"name":"pg_inspect","sourceInfo":{"source":"postgres-tools","path":"/work/.pi/extensions/postgres-tools.ts"}}]}}
+{"type":"message","id":"res-read","parentId":"observation-1","timestamp":"2026-03-15T14:20:03.200Z","message":{"role":"toolResult","timestamp":1773584403200,"toolCallId":"call-read","toolName":"read","isError":false,"content":[{"type":"text","text":"// pool.ts\\nexport async function withTransaction(fn) {\\n  const client = await pool.connect();\\n  try {\\n    await client.query('BEGIN');\\n    const res = await fn(client);\\n    await client.query('COMMIT');\\n    return res;\\n  } catch (err) {\\n    await client.query('ROLLBACK');\\n    throw err; // Bug: missing client.release() in error catch block!\\n  }\\n}"}]}}
 {"type":"message","id":"res-bench","parentId":"res-read","timestamp":"2026-03-15T14:20:04.500Z","message":{"role":"toolResult","timestamp":1773584404500,"toolCallId":"call-bench","toolName":"bash","isError":false,"content":[{"type":"text","text":"Running 50 concurrent workers for 5s...\\nRequests: 2,410 | Errors: 142 (Connection pool exhausted)\\np50: 68ms | p95: 490ms | p99: 1200ms"}]}}
-{"type":"message","id":"asst-2","parentId":"res-bench","timestamp":"2026-03-15T14:20:05.500Z","message":{"role":"assistant","timestamp":1773584405500,"provider":"anthropic","model":"claude-3-7-sonnet","content":[{"type":"thinking","thinking":"The issue is clear: withTransaction releases the client on normal path, but on rollback error it throws without calling client.release(). We should use try/finally."},{"type":"text","text":"Found the leak: in \`withTransaction\`, \`client.release()\` is omitted when an error occurs during transaction execution, causing pool exhaustion under load. I will wrap connection release in a \`finally\` block and run tests."},{"type":"toolCall","id":"call-write","name":"write_file","arguments":{"path":"src/db/pool.ts"}}]}}
-{"type":"message","id":"res-write","parentId":"asst-2","timestamp":"2026-03-15T14:20:06.200Z","message":{"role":"toolResult","timestamp":1773584406200,"toolCallId":"call-write","toolName":"write_file","isError":false,"content":[{"type":"text","text":"Successfully wrote 48 lines to src/db/pool.ts"}]}}
+{"type":"message","id":"asst-2","parentId":"res-bench","timestamp":"2026-03-15T14:20:05.500Z","message":{"role":"assistant","timestamp":1773584405500,"provider":"anthropic","model":"claude-3-7-sonnet","content":[{"type":"thinking","thinking":"The issue is clear: withTransaction releases the client on normal path, but on rollback error it throws without calling client.release(). We should use try/finally."},{"type":"text","text":"Found the leak: in \`withTransaction\`, \`client.release()\` is omitted when an error occurs during transaction execution, causing pool exhaustion under load. I will wrap connection release in a \`finally\` block and run tests."},{"type":"toolCall","id":"call-write","name":"write","arguments":{"path":"src/db/pool.ts","content":"updated transaction helper"}}]}}
+{"type":"message","id":"res-write","parentId":"asst-2","timestamp":"2026-03-15T14:20:06.200Z","message":{"role":"toolResult","timestamp":1773584406200,"toolCallId":"call-write","toolName":"write","isError":false,"content":[{"type":"text","text":"Successfully wrote 48 lines to src/db/pool.ts"}]}}
 {"type":"message","id":"asst-3","parentId":"res-write","timestamp":"2026-03-15T14:20:07.000Z","message":{"role":"assistant","timestamp":1773584407000,"provider":"anthropic","model":"claude-3-7-sonnet","content":[{"type":"toolCall","id":"call-test","name":"bash","arguments":{"command":"npm test"}}]}}
 {"type":"message","id":"res-test","parentId":"asst-3","timestamp":"2026-03-15T14:20:08.500Z","message":{"role":"toolResult","timestamp":1773584408500,"toolCallId":"call-test","toolName":"bash","isError":false,"content":[{"type":"text","text":"✓ tests/pool.test.ts (6 tests)\\n✓ tests/checkout.test.ts (18 tests)\\n\\nTest Files 2 passed (2)\\nTests 24 passed (24)\\nDuration 1.28s"}]}}
 {"type":"message","id":"asst-4","parentId":"res-test","timestamp":"2026-03-15T14:20:09.500Z","message":{"role":"assistant","timestamp":1773584409500,"provider":"anthropic","model":"claude-3-7-sonnet","content":[{"type":"text","text":"All 24 unit and transaction tests pass. I'll re-run the benchmark to confirm the fix under load."},{"type":"toolCall","id":"call-bench2","name":"bash","arguments":{"command":"npm run bench:checkout"}}]}}
@@ -40,7 +73,6 @@ const session2Jsonl = `{"type":"session","version":3,"id":"ecommerce-idempotency
 await writeFile(path.join(projectDir, 'perf.jsonl'), session1Jsonl + '\n')
 await writeFile(path.join(projectDir, 'idempotency.jsonl'), session2Jsonl)
 
-const token = 'preview-token'
 const standalonePath = path.join(projectRoot, 'dist', 'standalone', 'index.js')
 
 const child = spawn(process.execPath, [standalonePath], {
@@ -49,23 +81,14 @@ const child = spawn(process.execPath, [standalonePath], {
     ...process.env,
     PORT: '0',
     PI_CODING_AGENT_SESSION_DIR: sessionDir,
-    PI_SESSION_VIEWER_TOKEN: token,
   },
   stdio: ['ignore', 'pipe', 'inherit'],
 })
 
 let browser
+let failure
 try {
-  const startupLine = await new Promise((resolve, reject) => {
-    let output = ''
-    child.stdout.on('data', (chunk) => {
-      output += chunk.toString()
-      const line = output.split(/\r?\n/).find((val) => val.includes('http://127.0.0.1:'))
-      if (line) resolve(line)
-    })
-    child.once('error', reject)
-    child.once('exit', (code) => reject(new Error('exit ' + code)))
-  })
+  const startupLine = await waitForStdoutLine(child, line => line.includes('http://127.0.0.1:'))
 
   console.log('Server started:', startupLine)
 
@@ -82,37 +105,25 @@ try {
     localStorage.setItem('pi_session_viewer_locale', 'en')
   })
 
-  const url = startupLine.match(/http:\/\/127\.0\.0\.1:\d+/)?.[0]
-  if (!url) throw new Error('Preview server did not report its address')
-  await page.goto(`${url}/#token=${token}`, { waitUntil: 'networkidle' })
+  const startupUrl = startupLine.match(/http:\/\/127\.0\.0\.1:\d+\/#\S+/)?.[0]
+  if (!startupUrl) throw new Error('Preview server did not report its authenticated address')
+  await page.goto(startupUrl, { waitUntil: 'networkidle' })
 
-  // Switch to All projects scope in sidebar
   const allScopeTab = page.getByRole('tab', { name: /^All/ })
-  if (await allScopeTab.isVisible()) {
-    await allScopeTab.click()
-    await page.waitForTimeout(400)
-  }
+  await allScopeTab.waitFor({ state: 'visible' })
+  await allScopeTab.click()
 
-  // Click on the perf session
   const sessionCard = page.getByText('Profile query latency and fix connection leak').first()
-  if (await sessionCard.isVisible()) {
-    await sessionCard.click()
-    await page.waitForTimeout(600)
-  }
+  await sessionCard.waitFor({ state: 'visible' })
+  await sessionCard.click()
 
-  // Click the System Prompt event to show rich prompt composition
   const systemPromptRow = page.locator('.event--system-prompt').first()
-  if (await systemPromptRow.isVisible()) {
-    await systemPromptRow.click()
-    await page.waitForTimeout(500)
-  }
+  await systemPromptRow.waitFor({ state: 'visible' })
+  await systemPromptRow.click()
 
-  // Switch to Composition tab in Inspector
   const compositionTab = page.getByRole('tab', { name: 'Composition' })
-  if (await compositionTab.isVisible()) {
-    await compositionTab.click()
-    await page.waitForTimeout(400)
-  }
+  await compositionTab.waitFor({ state: 'visible' })
+  await compositionTab.click()
 
   const pngPath = path.join(scratchDir, 'preview-temp.png')
   const webpPath = path.join(projectRoot, 'assets', 'gallery-preview.webp')
@@ -125,8 +136,21 @@ try {
   console.log('WebP generated:', webpPath)
 
   console.log('Done!')
+} catch (error) {
+  failure = error
 } finally {
-  await browser?.close()
-  child.kill('SIGTERM')
-  await rm(scratchDir, { recursive: true, force: true })
+  const cleanup = await Promise.allSettled([
+    browser?.close(),
+    terminateChild(child),
+    rm(scratchDir, { recursive: true, force: true }),
+  ])
+  const failures = cleanup.filter(result => result.status === 'rejected')
+  if (failures.length > 0) {
+    const reasons = failures.map(result => result.reason)
+    failure = failure
+      ? new AggregateError([failure, ...reasons], 'Preview capture and cleanup failed')
+      : new AggregateError(reasons, 'Preview cleanup failed')
+  }
 }
+
+if (failure) throw failure

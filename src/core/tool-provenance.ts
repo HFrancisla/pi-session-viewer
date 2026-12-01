@@ -1,4 +1,4 @@
-import type { ToolDeclarationWithSource, ToolSourceInfo } from './types'
+import type { RawObject, ToolDeclarationWithSource, ToolSourceInfo } from './types'
 
 export interface ResolvedToolProvenance {
   kind: 'builtin' | 'extension' | 'sdk' | 'unknown'
@@ -8,18 +8,10 @@ export interface ResolvedToolProvenance {
   rawPath?: string
 }
 
-export interface ApiToolDefinition {
-  name: string
-  description?: string
-  parameters?: unknown
-  constrainedSampling?: unknown
-}
-
-/**
- * 仅提取原生工具声明字段，不混入补充观测。
- */
-export function sanitizeToolForApi(tool: ToolDeclarationWithSource): ApiToolDefinition {
-  const result: ApiToolDefinition = { name: tool.name }
+/** 请求观测存在时展示实际 Provider 声明，否则展示 Pi 原生声明。 */
+export function sanitizeToolForApi(tool: ToolDeclarationWithSource): RawObject {
+  if (tool.request) return tool.request
+  const result: RawObject = { name: tool.name }
   if (tool.description !== undefined) {
     result.description = tool.description
   }
@@ -96,12 +88,13 @@ export function extractExtensionName(filePath: string | undefined): string | und
 
   // 3. Parent directory of index.ts/js (or parent of dist/build/src/extensions)
   const parts = normalized.split('/').filter(Boolean)
-  if (parts.length > 0) {
-    const last = parts[parts.length - 1]
-    if (/^index\.[a-zA-Z0-9]+$/.test(last) && parts.length > 1) {
-      const parent = parts[parts.length - 2]
-      if (['dist', 'build', 'src', 'lib', 'extensions'].includes(parent) && parts.length > 2) {
-        return parts[parts.length - 3]
+  const last = parts.at(-1)
+  if (last) {
+    if (/^index\.[a-zA-Z0-9]+$/.test(last)) {
+      const parent = parts.at(-2)
+      if (!parent) return last.replace(/\.[a-zA-Z0-9]+$/, '')
+      if (['dist', 'build', 'src', 'lib', 'extensions'].includes(parent)) {
+        return parts.at(-3) ?? parent
       }
       return parent
     }
@@ -120,7 +113,7 @@ export function resolveToolProvenance(
   fallbackToolName?: string
 ): ResolvedToolProvenance {
   const name = tool?.name ?? fallbackToolName ?? ''
-  const sourceInfo = (tool?.sourceInfo ?? {}) as ToolSourceInfo
+  const sourceInfo: ToolSourceInfo = tool?.sourceInfo ?? {}
 
   const rawPath = typeof sourceInfo.path === 'string' ? sourceInfo.path : undefined
   const source = typeof sourceInfo.source === 'string' ? sourceInfo.source : undefined
@@ -129,33 +122,36 @@ export function resolveToolProvenance(
   // 1. Explicit Built-in tools: runtime says builtin or the path is synthetic builtin
   if (source === 'builtin' || synthetic === 'builtin') {
     const path = rawPath ?? `builtin:${name}`
+    const displayPath = formatDisplayPath(path)
     return {
       kind: 'builtin',
       isBuiltin: true,
-      displayPath: formatDisplayPath(path),
+      ...(displayPath ? { displayPath } : {}),
       rawPath: path,
     }
   }
 
   // 2. SDK tools
   if (source === 'sdk' || synthetic === 'sdk') {
+    const displayPath = formatDisplayPath(rawPath)
     return {
       kind: 'sdk',
       isBuiltin: false,
       extensionName: 'SDK',
-      displayPath: formatDisplayPath(rawPath),
-      rawPath,
+      ...(displayPath ? { displayPath } : {}),
+      ...(rawPath ? { rawPath } : {}),
     }
   }
 
   // 3. Other synthetic paths (`<inline:1>`, `<inline:name>`): code-registered, so
   // the synthetic source is the name and the path must not be parsed as a file.
   if (synthetic && rawPath) {
+    const displayPath = formatDisplayPath(rawPath)
     return {
       kind: 'extension',
       isBuiltin: false,
       extensionName: synthetic,
-      displayPath: formatDisplayPath(rawPath),
+      ...(displayPath ? { displayPath } : {}),
       rawPath,
     }
   }
@@ -167,11 +163,12 @@ export function resolveToolProvenance(
       (typeof sourceInfo.baseDir === 'string' ? extractExtensionName(sourceInfo.baseDir) : undefined) ||
       cleanSourceIdentifier(source)
 
+    const displayPath = formatDisplayPath(rawPath)
     return {
       kind: 'extension',
       isBuiltin: false,
-      extensionName: extName,
-      displayPath: formatDisplayPath(rawPath),
+      ...(extName ? { extensionName: extName } : {}),
+      ...(displayPath ? { displayPath } : {}),
       rawPath,
     }
   }

@@ -28,10 +28,12 @@ export function SubagentControl({ eventId, references, onSelect, onOpen }: Props
     const margin = 8
     const below = Math.max(0, innerHeight - anchor.bottom - gap - margin)
     const above = Math.max(0, anchor.top - gap - margin)
-    const useBelow = below >= menu.offsetHeight || below >= above
-    menu.style.maxHeight = Math.min(innerHeight / 2, useBelow ? below : above) + 'px'
+    const maxAvailableHeight = Math.max(below, above)
+    menu.style.maxHeight = Math.min(innerHeight / 2, maxAvailableHeight) + 'px'
+    const menuHeight = menu.getBoundingClientRect().height
+    const useBelow = below >= menuHeight || below >= above
     const left = Math.max(margin, Math.min(anchor.left, innerWidth - menu.offsetWidth - margin))
-    const top = useBelow ? anchor.bottom + gap : anchor.top - gap - menu.offsetHeight
+    const top = useBelow ? anchor.bottom + gap : Math.max(margin, anchor.top - gap - menuHeight)
     menu.style.left = left + 'px'
     menu.style.top = top + 'px'
 
@@ -50,13 +52,13 @@ export function SubagentControl({ eventId, references, onSelect, onOpen }: Props
       setOpen(false)
       button.focus({ preventScroll: true })
     }
-    document.addEventListener('pointerdown', outside)
+    document.addEventListener('mousedown', outside)
     document.addEventListener('focusin', outside)
     document.addEventListener('keydown', escape, true)
     window.addEventListener('scroll', scroll, true)
     window.addEventListener('resize', resize)
     return () => {
-      document.removeEventListener('pointerdown', outside)
+      document.removeEventListener('mousedown', outside)
       document.removeEventListener('focusin', outside)
       document.removeEventListener('keydown', escape, true)
       window.removeEventListener('scroll', scroll, true)
@@ -64,7 +66,8 @@ export function SubagentControl({ eventId, references, onSelect, onOpen }: Props
     }
   }, [open])
 
-  if (!references.length) return null
+  const primaryReference = references[0]
+  if (!primaryReference) return null
 
   return (
     <span className="event-subagent-control">
@@ -72,7 +75,7 @@ export function SubagentControl({ eventId, references, onSelect, onOpen }: Props
         ref={trigger}
         type="button"
         className="event-subagent-tag"
-        aria-label={multiple ? `${t.timeline.openSubagent} (${references.length})` : `${t.timeline.openSubagent}: ${references[0].agentName ?? t.timeline.subagentTag}`}
+        aria-label={multiple ? `${t.timeline.openSubagent} (${references.length})` : `${t.timeline.openSubagent}: ${primaryReference.agentName ?? t.timeline.subagentTag}`}
         aria-expanded={multiple ? open : undefined}
         aria-controls={multiple && open ? id : undefined}
         title={multiple ? t.timeline.chooseSubagent : t.timeline.openSubagent}
@@ -80,7 +83,7 @@ export function SubagentControl({ eventId, references, onSelect, onOpen }: Props
           event.stopPropagation()
           onSelect()
           if (multiple) setOpen(value => !value)
-          else onOpen(references[0])
+          else onOpen(primaryReference)
         }}
         onKeyDown={(event) => {
           event.stopPropagation()
@@ -91,7 +94,7 @@ export function SubagentControl({ eventId, references, onSelect, onOpen }: Props
         }}
       >
         <Bot size={12} aria-hidden="true" />
-        <span>{multiple ? `${references.length} ${t.timeline.subagentTag}` : references[0].agentName ?? t.timeline.subagentTag}</span>
+        <span>{multiple ? `${references.length} ${t.timeline.subagentTag}` : primaryReference.agentName ?? t.timeline.subagentTag}</span>
         <span className="subagent-tag-arrow" aria-hidden="true">{multiple ? <ChevronDown size={12} /> : <ArrowRight size={12} />}</span>
       </button>
       {multiple && open && createPortal(
@@ -101,7 +104,7 @@ export function SubagentControl({ eventId, references, onSelect, onOpen }: Props
           className="event-subagent-options"
           role="group"
           aria-label={t.timeline.chooseSubagent}
-          onPointerDown={event => event.stopPropagation()}
+          onMouseDown={event => event.stopPropagation()}
           onClick={event => event.stopPropagation()}
           onKeyDown={event => {
             event.stopPropagation()

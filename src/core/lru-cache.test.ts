@@ -5,6 +5,8 @@ describe('createLruCache', () => {
   it('returns stored values and misses unknown keys', () => {
     const cache = createLruCache<string>({ maxEntries: 2 })
     cache.set('a', 'A')
+    expect(cache.has('a')).toBe(true)
+    expect(cache.has('missing')).toBe(false)
     expect(cache.get('a')).toBe('A')
     expect(cache.get('missing')).toBeUndefined()
   })
@@ -63,6 +65,18 @@ describe('createLruCache', () => {
     expect(cache.weight).toBe(2)
   })
 
+  it('deletes an entry and releases its weight', () => {
+    const cache = createLruCache<string>({ maxEntries: 2, maxWeight: 10, weigh: (value) => value.length })
+    cache.set('a', 'abc')
+    cache.set('b', 'de')
+
+    expect(cache.delete('a')).toBe(true)
+    expect(cache.delete('missing')).toBe(false)
+    expect(cache.has('a')).toBe(false)
+    expect(cache.size).toBe(1)
+    expect(cache.weight).toBe(2)
+  })
+
   it('clear releases everything', () => {
     const cache = createLruCache<string>({ maxEntries: 2, maxWeight: 100, weigh: (value) => value.length })
     cache.set('a', 'abc')
@@ -75,5 +89,17 @@ describe('createLruCache', () => {
     expect(() => createLruCache({ maxEntries: 0 })).toThrow(RangeError)
     expect(() => createLruCache({ maxEntries: 1.5 })).toThrow(RangeError)
     expect(() => createLruCache({ maxEntries: 1, maxWeight: -1 })).toThrow(RangeError)
+  })
+
+  it('rejects invalid entry weights before they corrupt cache accounting', () => {
+    const nan = createLruCache<number>({ maxEntries: 2, maxWeight: 10, weigh: (value) => value === 1 ? 1 : Number.NaN })
+    const negative = createLruCache<number>({ maxEntries: 2, maxWeight: 10, weigh: () => -1 })
+
+    nan.set('existing', 1)
+    expect(() => nan.set('existing', 2)).toThrow(RangeError)
+    expect(() => negative.set('bad', 1)).toThrow(RangeError)
+    expect(nan.get('existing')).toBe(1)
+    expect(nan.size).toBe(1)
+    expect(nan.weight).toBe(1)
   })
 })

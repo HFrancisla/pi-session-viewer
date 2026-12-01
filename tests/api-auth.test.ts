@@ -3,7 +3,8 @@ import { fetchSessions } from '../src/web/api'
 
 describe('authenticated session API client', () => {
   it('sends the instance token only in the Authorization header', async () => {
-    const fetchMock = vi.fn(async () => Response.json({ root: '/sessions', sessions: [], warnings: [] }))
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
+      Response.json({ root: '/sessions', sessions: [], warnings: [] }))
     vi.stubGlobal('fetch', fetchMock)
 
     await fetchSessions('secret-token')

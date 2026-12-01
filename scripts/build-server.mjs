@@ -6,8 +6,7 @@ await build({
   entryPoints: [path.resolve('src/server/standalone.ts')],
   external: [],
   format: 'esm',
-  outfile: path.resolve('dist/standalone/index.js'),
+  outfile: path.resolve(process.env.PI_SESSION_VIEWER_OUTPUT_ROOT ?? 'dist', 'standalone/index.js'),
   platform: 'node',
-  sourcemap: 'linked',
   target: 'node26',
 })

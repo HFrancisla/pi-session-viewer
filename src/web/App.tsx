@@ -67,13 +67,13 @@ function App() {
   const timelineRef = useRef<TimelineHandle>(null)
 
   const [controller] = useState(() => createSessionViewController<File>({
-    readServerSession: async (token) => {
+    readServerSession: async (token, signal) => {
       if (!accessToken) throw { code: 'missing-token' }
-      return fetchSession(token, accessToken)
+      return fetchSession(token, accessToken, signal)
     },
-    resolveSubagent: async (targetFile, parentRelative) => {
+    resolveSubagent: async (targetFile, parentRelative, signal) => {
       if (!accessToken) throw { code: 'missing-token' }
-      return resolveSession(targetFile, parentRelative, accessToken)
+      return resolveSession(targetFile, parentRelative, accessToken, signal)
     },
     readImportedFile: (source) => source.file.text(),
     refreshCatalog: async () => {
@@ -142,7 +142,11 @@ function App() {
 
   const openSubagent = useCallback((reference: SubagentReference, sourceEventId?: string) => {
     const viewport = timelineRef.current?.getViewport() ?? null
-    void controller.dispatch({ type: 'open-subagent', reference, sourceEventId, viewport })
+    void controller.dispatch({
+      type: 'open-subagent', reference,
+      ...(sourceEventId !== undefined ? { sourceEventId } : {}),
+      viewport,
+    })
   }, [controller])
 
   const returnToParent = useCallback(() => {
@@ -173,7 +177,7 @@ function App() {
       case 'missing-token': return t.header.missingToken
       case 'invalid-session': return t.header.invalidSessionFile
       case 'subagent-transcript-only': return t.header.subagentTranscriptOnly
-      case 'operation-failed': return t.header.operationFailed
+      case 'operation-failed': return error.message ?? t.header.operationFailed
     }
   }
   const loadError = sessionState.loadError ? errorMessage(sessionState.loadError) : null
@@ -235,7 +239,7 @@ function App() {
           <IconButton
             icon={RefreshCw}
             iconSize={18}
-            iconClassName={sessionLoading || catalog.loading ? 'spin' : undefined}
+            {...(sessionLoading || catalog.loading ? { iconClassName: 'spin' } : {})}
             label={t.header.reloadTitle}
             onClick={refreshCurrent}
             disabled={sessionLoading || catalog.loading || (!accessToken && !importedFile)}
@@ -292,9 +296,9 @@ function App() {
                 turns={visibleTurns}
                 allEvents={view.events}
                 selectedEventId={selectedEventId}
-                restorePosition={restorePosition}
+                {...(restorePosition !== undefined ? { restorePosition } : {})}
                 selectedLeafId={selectedLeafId}
-                contextProjection={activeContextProjection}
+                {...(activeContextProjection ? { contextProjection: activeContextProjection } : {})}
                 enabledKinds={enabledKinds}
                 onSelectEvent={selectEvent}
                 onSelectBranch={selectBranch}
@@ -317,7 +321,7 @@ function App() {
         <Inspector
           key={JSON.stringify([selectedToken, importedFile?.name, importedFile?.lastModified, parsedSession?.header?.id, selectedEventId])}
           event={selectedEvent}
-          cwd={parsedSession?.header?.cwd}
+          {...(parsedSession?.header?.cwd !== undefined ? { cwd: parsedSession.header.cwd } : {})}
           onJumpToEvent={jumpToSelectedEvent}
           onJumpToEntry={jumpToEntry}
         />

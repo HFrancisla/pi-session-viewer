@@ -14,8 +14,10 @@ describe('Pi package extension entrypoint', () => {
 
     expect(events).toEqual(expect.arrayContaining([
       'session_start',
-      'before_agent_start',
+      'session_tree',
+      'turn_start',
       'before_provider_request',
+      'turn_end',
       'agent_settled',
       'session_shutdown',
     ]))
@@ -23,19 +25,18 @@ describe('Pi package extension entrypoint', () => {
   })
 
   it('closes the panel controller when Pi emits session_shutdown', async () => {
-    const handlers = new Map<string, (event: unknown, context: any) => unknown>()
+    const handlers = new Map<string, (event: unknown, context: unknown) => unknown>()
     let stopCount = 0
     const pi = {
-      on: (event: string, handler: (event: unknown, context: any) => unknown) => { handlers.set(event, handler) },
+      on: (event: string, handler: (event: unknown, context: unknown) => unknown) => { handlers.set(event, handler) },
       registerCommand: () => {},
     }
 
     registerExtension(pi as never, {
       controller: {
-        start: async () => ({ host: '127.0.0.1', port: 1, token: 'x', url: 'http://127.0.0.1:1/#token=x' }),
+        start: async () => ({ url: 'http://127.0.0.1:1/#token=x' }),
         stop: async () => { stopCount += 1 },
-        getState: () => 'running',
-        getPanel: () => ({ host: '127.0.0.1', port: 1, token: 'x', url: 'http://127.0.0.1:1/#token=x' }),
+        getPanel: () => ({ url: 'http://127.0.0.1:1/#token=x' }),
       },
     })
     await handlers.get('session_shutdown')?.({}, {})

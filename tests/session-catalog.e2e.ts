@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test'
+import { expect, test } from './helpers/playwright'
 
 const projectCwds = [
   '/work/project-a',
@@ -7,10 +7,16 @@ const projectCwds = [
   '/work/project-d',
 ]
 
+function projectCwdAt(index: number): string {
+  const cwd = projectCwds[index]
+  if (!cwd) throw new Error(`Expected a project cwd at index ${index}.`)
+  return cwd
+}
+
 function syntheticSessions() {
   return Array.from({ length: 400 }, (_, offset) => {
     const number = offset + 1
-    const cwd = projectCwds[Math.floor(offset / 100)]
+    const cwd = projectCwdAt(Math.floor(offset / 100))
     const token = `synthetic-${String(number).padStart(3, '0')}`
     const timestamp = new Date(Date.UTC(2026, 0, 1, 0, number)).toISOString()
 
@@ -21,6 +27,7 @@ function syntheticSessions() {
       cwd,
       timestamp,
       modifiedAt: timestamp,
+      fileVersion: token,
       relativePath: `${cwd.slice('/work/'.length)}/${token}.jsonl`,
     }
   })
@@ -59,7 +66,7 @@ test('virtualizes the 400-session catalog across scope, filtering, selection and
     await route.fulfill({
       json: {
         root: '/synthetic/sessions',
-        currentCwd: projectCwds[0],
+        currentCwd: projectCwdAt(0),
         projects,
         sessions,
         warnings: [],
@@ -79,6 +86,7 @@ test('virtualizes the 400-session catalog across scope, filtering, selection and
         token,
         relativePath: session.relativePath,
         modifiedAt: session.modifiedAt,
+        fileVersion: session.fileVersion,
         content: sessionContent(number, session.cwd),
       },
     })
@@ -94,7 +102,7 @@ test('virtualizes the 400-session catalog across scope, filtering, selection and
 
   await page.getByRole('tab', { name: 'All (400)' }).click()
   const projectFilter = page.getByRole('combobox', { name: 'Filter by project' })
-  await projectFilter.selectOption(projectCwds[1])
+  await projectFilter.selectOption(projectCwdAt(1))
   await expect(sessionList.locator('.session-item').first()).toContainText('Synthetic session 101')
   expect(await sessionList.locator('.session-item').count()).toBeLessThan(40)
 
@@ -107,18 +115,36 @@ test('virtualizes the 400-session catalog across scope, filtering, selection and
   await expect(allProjectsOption).toBeAttached()
   await projectFilter.selectOption('')
   await expect(sessionList.locator('.session-item').first()).toContainText('Synthetic session 1')
+
+  await sessionList.focus()
+  await expect(sessionList).toHaveAttribute('role', 'listbox')
+  await page.keyboard.press('End')
+  await expect(sessionList).toHaveAttribute('aria-activedescendant', 'session-option-399')
+  await expect(sessionList.locator('#session-option-399')).toContainText('Synthetic session 400')
+  await page.keyboard.press('Enter')
+  await expect(sessionList.locator('#session-option-399')).toHaveAttribute('aria-selected', 'true')
+  await expect(page.locator('.header-session strong')).toHaveText('Synthetic session 400')
+
   await sessionList.evaluate((element) => { element.scrollTop = element.scrollHeight })
 
   const lastSession = sessionList.locator('.session-item').filter({ hasText: 'Synthetic session 400' })
   await expect(lastSession).toBeVisible()
   expect(await sessionList.locator('.session-item').count()).toBeLessThan(40)
   await lastSession.click()
-  await expect(lastSession).toHaveAttribute('aria-current', 'page')
+  await expect(lastSession).toHaveAttribute('aria-selected', 'true')
   await expect(page.locator('.header-session strong')).toHaveText('Synthetic session 400')
 
   await sessionList.evaluate((element) => { element.scrollTop = 0 })
-  await sessionList.evaluate((element) => { element.scrollTop = element.scrollHeight })
-  await expect(lastSession).toHaveAttribute('aria-current', 'page')
+  await page.getByRole('tab', { name: 'All (400)' }).focus()
+  await expect(sessionList).not.toBeFocused()
+  await sessionList.focus()
+  await expect(sessionList).toBeFocused()
+  await expect(sessionList).not.toHaveAttribute('aria-activedescendant', 'session-option-399')
+  const visibleActive = await sessionList.getAttribute('aria-activedescendant')
+  expect(visibleActive).not.toBeNull()
+  expect(await page.evaluate((id) => document.getElementById(id ?? '') !== null, visibleActive)).toBe(true)
+  await page.keyboard.press('Enter')
+  await expect(page.locator('.header-session strong')).not.toHaveText('Synthetic session 400')
 
 
 })

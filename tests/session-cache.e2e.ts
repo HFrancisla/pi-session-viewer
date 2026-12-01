@@ -1,11 +1,10 @@
-import { expect, test } from '@playwright/test'
+import { expect, test } from './helpers/playwright'
 
 const cwd = '/work/demo'
 
 /**
- * The file's version is the single source of truth: the catalog and the session
- * payload both derive their `modifiedAt` from it, exactly as the real server keeps
- * both from the same `stat`. That is what makes a cache key comparable.
+ * `versions` 模拟服务端提供的强文件版本标识；Catalog 与 Session payload 必须
+ * 返回同一个 `fileVersion`，而 `modifiedAt` 只负责时间展示与排序。
  */
 let versions: Record<string, string> = {}
 let labels: Record<string, string> = {}
@@ -19,6 +18,7 @@ function session(token: string) {
     cwd,
     timestamp: '2026-01-01T00:00:00.000Z',
     modifiedAt: `2026-01-01T00:00:0${versions[token]}.000Z`,
+    fileVersion: `version-${versions[token]}`,
     relativePath: `demo/${token}.jsonl`,
   }
 }
@@ -65,12 +65,15 @@ test('a revisited session is served from the client cache', async ({ page }) => 
       await route.fulfill({ status: 404, json: { error: 'not found' } })
       return
     }
+    const label = labels[token]
+    if (label === undefined) throw new Error(`Missing content fixture for ${token}`)
     await route.fulfill({
       json: {
         token,
         relativePath: `demo/${token}.jsonl`,
         modifiedAt: session(token).modifiedAt,
-        content: content(labels[token]),
+        fileVersion: session(token).fileVersion,
+        content: content(label),
       },
     })
   })
@@ -82,11 +85,11 @@ test('a revisited session is served from the client cache', async ({ page }) => 
   const parses = () => page.evaluate(() => performance.getEntriesByName('pi-session-viewer:parse-session').length)
 
   // Visit the other session, then come back: neither a request nor a parse.
-  await page.getByRole('button', { name: /Session beta/ }).click()
+  await page.getByRole('option', { name: /Session beta/ }).click()
   await expect(page.getByText('Open session B', { exact: true }).first()).toBeVisible()
   const parsesAfterBoth = await parses()
 
-  await page.getByRole('button', { name: /Session alpha/ }).click()
+  await page.getByRole('option', { name: /Session alpha/ }).click()
   await expect(page.getByText('Open session A', { exact: true }).first()).toBeVisible()
   expect(requests).toEqual(['alpha', 'beta'])
   expect(await parses()).toBe(parsesAfterBoth)
@@ -108,9 +111,9 @@ test('a revisited session is served from the client cache', async ({ page }) => 
   expect(requests).toEqual(['alpha', 'beta', 'alpha'])
 
   // What the reload stored is what a later visit hits.
-  await page.getByRole('button', { name: /Session beta/ }).click()
+  await page.getByRole('option', { name: /Session beta/ }).click()
   await expect(page.getByText('Open session B', { exact: true }).first()).toBeVisible()
-  await page.getByRole('button', { name: /Session alpha/ }).click()
+  await page.getByRole('option', { name: /Session alpha/ }).click()
   await expect(page.getByText('Open session A (updated)', { exact: true }).first()).toBeVisible()
   expect(requests).toEqual(['alpha', 'beta', 'alpha'])
 })

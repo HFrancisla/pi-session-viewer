@@ -59,6 +59,7 @@ export function buildCausalLayout(events: TimelineEvent[]): CausalLayout {
 
     if (event.kind === 'tool-result' && callId && active.has(callId)) {
       const lane = active.get(callId)
+      if (lane === undefined) throw new Error(`Active tool call ${callId} has no lane.`)
       byEventId.set(event.id, {
         segments: activeSegments(active, callId, 'end'),
         eventLane: lane,

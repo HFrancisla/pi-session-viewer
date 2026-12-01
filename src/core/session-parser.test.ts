@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { SUPPORTED_SESSION_VERSION, type ParseWarning } from './types'
 import { getPath, getSessionTitle, KNOWN_ENTRY_TYPES, parseSessionJsonl } from './session-parser'
 
 function jsonl(...lines: unknown[]): string {
@@ -7,7 +8,7 @@ function jsonl(...lines: unknown[]): string {
 
 const header = {
   type: 'session',
-  version: 3,
+  version: SUPPORTED_SESSION_VERSION,
   id: 'session-1',
   timestamp: '2026-01-01T10:00:00.000Z',
   cwd: '/work/demo',
@@ -36,7 +37,7 @@ describe('parseSessionJsonl: DAG & Branch structure', () => {
     expect(session.warnings).toEqual([])
     expect(session.currentLeafId).toBe('a1')
     expect(session.branches).toEqual([
-      { leafId: 'a1', label: 'Current branch', timestamp: '2026-01-01T10:00:02.000Z', isCurrent: true },
+      { leafId: 'a1', label: 'Current branch', labelSource: 'generated', timestamp: '2026-01-01T10:00:02.000Z', isCurrent: true },
     ])
   })
 
@@ -55,9 +56,9 @@ describe('parseSessionJsonl: DAG & Branch structure', () => {
     expect(session.currentLeafId).toBe('new')
     expect(session.branches).toHaveLength(2)
     // Current branch is first
-    expect(session.branches[0]).toMatchObject({ leafId: 'new', isCurrent: true, label: 'Current branch' })
+    expect(session.branches[0]).toMatchObject({ leafId: 'new', isCurrent: true, label: 'Current branch', labelSource: 'generated' })
     // Historical branch with label
-    expect(session.branches[1]).toMatchObject({ leafId: 'l1', isCurrent: false, label: '方案 A' })
+    expect(session.branches[1]).toMatchObject({ leafId: 'l1', isCurrent: false, label: '方案 A', labelSource: 'recorded' })
   })
 
   it('continues after malformed, unknown, and disconnected entries with warnings', () => {
@@ -101,6 +102,113 @@ describe('parseSessionJsonl: DAG & Branch structure', () => {
     expect(session.warnings.some((w) => w.code === 'invalid-header')).toBe(true)
   })
 
+  it('rejects malformed session headers instead of exposing partial metadata', () => {
+    const source = jsonl(
+      { type: 'session', id: 'missing-version', timestamp: header.timestamp, cwd: header.cwd },
+      entry('u1', null, '2026-01-01T10:00:01.000Z', { role: 'user', content: 'Still parse entries' }),
+    )
+
+    const session = parseSessionJsonl(source)
+
+    expect(session.header).toBeNull()
+    expect(session.entries).toHaveLength(1)
+    expect(session.warnings.filter((warning) => warning.code === 'invalid-header')).toEqual([
+      expect.objectContaining({ line: 1, message: expect.stringContaining('not a valid session header') }),
+    ])
+  })
+
+  it('rejects session headers from unsupported format versions', () => {
+    const session = parseSessionJsonl(jsonl({ ...header, version: SUPPORTED_SESSION_VERSION - 1 }))
+
+    expect(session.header).toBeNull()
+    expect(session.warnings).toEqual([
+      expect.objectContaining({ code: 'invalid-header', line: 1 }),
+    ])
+  })
+
+  it('skips entries that do not match the current Pi entry base shape', () => {
+    const session = parseSessionJsonl(jsonl(
+      header,
+      { type: 'message', id: 'missing-parent', timestamp: '2026-01-01T10:00:01.000Z', message: { role: 'user', content: 'x' } },
+      { type: 'message', id: 'missing-time', parentId: null, message: { role: 'user', content: 'y' } },
+      { type: 'message', id: 'blank-parent', parentId: '   ', timestamp: '2026-01-01T10:00:02.000Z', message: { role: 'user', content: 'z' } },
+      { type: 'message', id: '   ', parentId: null, timestamp: '2026-01-01T10:00:02.100Z', message: { role: 'user', content: 'blank id' } },
+      { type: '   ', id: 'blank-type', parentId: null, timestamp: '2026-01-01T10:00:02.200Z' },
+      { type: 'message', id: 'blank-time', parentId: null, timestamp: '   ', message: { role: 'user', content: 'blank time' } },
+      entry('valid', null, '2026-01-01T10:00:03.000Z', { role: 'user', content: 'valid' }),
+    ))
+
+    expect(session.entries.map((item) => item.id)).toEqual(['valid'])
+    expect(session.warnings.filter((warning) => warning.code === 'invalid-entry')).toHaveLength(6)
+  })
+
+  it('在原生重放前拒绝损坏的当前 SystemMessage payload', () => {
+    const source = jsonl(
+      header,
+      entry('bad-content', null, '2026-01-01T10:00:01.000Z', {
+        role: 'system', timestamp: 1, content: { text: 'not a Pi system message' },
+      }),
+      entry('bad-tools', null, '2026-01-01T10:00:02.000Z', {
+        role: 'system', timestamp: 2, content: '', toolsAdded: [null],
+      }),
+      entry('bad-constrained-sampling', null, '2026-01-01T10:00:02.500Z', {
+        role: 'system',
+        timestamp: 2.5,
+        content: '',
+        toolsAdded: [{ name: 'read', description: 'Read files', parameters: {}, constrainedSampling: true }],
+      }),
+      {
+        type: 'compaction', id: 'bad-checkpoint', parentId: null,
+        timestamp: '2026-01-01T10:00:03.000Z', summary: 'bad checkpoint',
+        systemMessage: { role: 'system', timestamp: 3, content: { text: 'bad' } },
+      },
+      {
+        type: 'context_edit', id: 'bad-edit', parentId: null,
+        timestamp: '2026-01-01T10:00:03.500Z', targetId: 'valid',
+        replacement: 'obsolete direct replacement',
+      },
+      entry('valid', null, '2026-01-01T10:00:04.000Z', {
+        role: 'user', timestamp: 4, content: 'still usable',
+      }),
+    )
+
+    const session = parseSessionJsonl(source)
+
+    expect(session.entries.map(item => item.id)).toEqual(['valid'])
+    expect(session.warnings.filter(warning => warning.code === 'invalid-entry')).toHaveLength(5)
+  })
+
+  it('skips an additional session header rather than treating it as a tree entry', () => {
+    const source = jsonl(
+      header,
+      { ...header, id: 'second-session' },
+      entry('u1', null, '2026-01-01T10:00:01.000Z', { role: 'user', content: 'Only real entry' }),
+    )
+
+    const session = parseSessionJsonl(source)
+
+    expect(session.header?.id).toBe('session-1')
+    expect(session.entries.map((item) => item.id)).toEqual(['u1'])
+    expect(session.warnings).toEqual([
+      expect.objectContaining({ code: 'invalid-header', line: 2, message: expect.stringContaining('additional session header') }),
+    ])
+  })
+
+  it('does not accept a session header that appears after the first line', () => {
+    const source = jsonl(
+      entry('u1', null, '2026-01-01T10:00:01.000Z', { role: 'user', content: 'Not a header' }),
+      header,
+    )
+
+    const session = parseSessionJsonl(source)
+
+    expect(session.header).toBeNull()
+    expect(session.entries.map((item) => item.id)).toEqual(['u1'])
+    expect(session.warnings).toEqual(expect.arrayContaining([
+      expect.objectContaining({ code: 'invalid-header', line: 2, message: expect.stringContaining('must be the first line') }),
+    ]))
+  })
+
   it('detects cycles in parentId and warns without infinite recursion', () => {
     const source = jsonl(
       header,
@@ -112,14 +220,28 @@ describe('parseSessionJsonl: DAG & Branch structure', () => {
 
     expect(session.warnings.some((w) => w.code === 'cycle')).toBe(true)
   })
+
+  it('detects cycles outside the current branch', () => {
+    const source = jsonl(
+      header,
+      entry('cycle-a', 'cycle-b', '2026-01-01T10:00:01.000Z', { role: 'user', content: 'A' }),
+      entry('cycle-b', 'cycle-a', '2026-01-01T10:00:02.000Z', { role: 'assistant', content: 'B' }),
+      entry('current', null, '2026-01-01T10:00:03.000Z', { role: 'user', content: 'Current' }),
+    )
+
+    const session = parseSessionJsonl(source)
+
+    expect(session.currentLeafId).toBe('current')
+    expect(session.warnings.filter((warning) => warning.code === 'cycle')).toHaveLength(1)
+  })
 })
 
 describe('getPath', () => {
   it('returns ordered path from root to leaf', () => {
     const entries = [
-      { id: '1', parentId: null, type: 'message', line: 1, raw: {} },
-      { id: '2', parentId: '1', type: 'message', line: 2, raw: {} },
-      { id: '3', parentId: '2', type: 'message', line: 3, raw: {} },
+      { id: '1', parentId: null, type: 'message', timestamp: '2026-01-01T10:00:01.000Z', line: 1, raw: {} },
+      { id: '2', parentId: '1', type: 'message', timestamp: '2026-01-01T10:00:02.000Z', line: 2, raw: {} },
+      { id: '3', parentId: '2', type: 'message', timestamp: '2026-01-01T10:00:03.000Z', line: 3, raw: {} },
     ]
 
     const path = getPath(entries, '3')
@@ -127,13 +249,13 @@ describe('getPath', () => {
   })
 
   it('stops and adds warning when cycle is detected', () => {
-    const warnings: { code: string; line?: number; message: string }[] = []
+    const warnings: ParseWarning[] = []
     const entries = [
-      { id: '1', parentId: '2', type: 'message', line: 1, raw: {} },
-      { id: '2', parentId: '1', type: 'message', line: 2, raw: {} },
+      { id: '1', parentId: '2', type: 'message', timestamp: '2026-01-01T10:00:01.000Z', line: 1, raw: {} },
+      { id: '2', parentId: '1', type: 'message', timestamp: '2026-01-01T10:00:02.000Z', line: 2, raw: {} },
     ]
 
-    const path = getPath(entries, '2', warnings as any)
+    const path = getPath(entries, '2', warnings)
     expect(path.length).toBeLessThanOrEqual(2)
     expect(warnings.some((w) => w.code === 'cycle')).toBe(true)
   })

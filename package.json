@@ -15,11 +15,12 @@
     "dist",
     "README.md",
     "README.zh-CN.md",
+    "THIRD_PARTY_LICENSES.md",
     "LICENSE"
   ],
   "repository": {
     "type": "git",
-    "url": "https://github.com/HFrancisla/pi-session-viewer.git"
+    "url": "git+https://github.com/HFrancisla/pi-session-viewer.git"
   },
   "homepage": "https://github.com/HFrancisla/pi-session-viewer",
   "bugs": {
@@ -30,7 +31,7 @@
     "access": "public"
   },
   "peerDependencies": {
-    "@earendil-works/pi-coding-agent": "^1.6.0"
+    "@earendil-works/pi-coding-agent": "1.7.0"
   },
   "engines": {
     "node": ">=26.0.0"
@@ -42,40 +43,63 @@
     "image": "https://raw.githubusercontent.com/hfrancisla/pi-session-viewer/main/assets/gallery-preview.webp"
   },
   "scripts": {
-    "dev": "tsx server/dev-server.ts",
-    "dev:extension": "node scripts/build-extension.mjs --watch",
-    "build": "npm run clean && npm run build:web && npm run build:extension && npm run build:standalone",
-    "build:web": "tsc --noEmit && vite build --outDir dist/web",
-    "build:extension": "node scripts/build-extension.mjs",
-    "build:standalone": "node scripts/build-server.mjs",
+    "dev": "npm run dev:web",
+    "dev:pi": "node scripts/dev-pi.mjs",
+    "build": "node scripts/artifact-build.mjs all",
+    "build:pi": "node scripts/artifact-build.mjs pi",
+    "build:web": "node scripts/artifact-build.mjs web",
+    "build:extension": "node scripts/artifact-build.mjs extension",
+    "build:standalone": "node scripts/artifact-build.mjs standalone",
     "start": "node dist/standalone/index.js",
     "test": "vitest run --fileParallelism=false",
     "test:ui": "playwright test",
     "test:package": "node scripts/test-package.mjs",
+    "lint": "oxlint src scripts tests vite.config.ts playwright.config.ts --deny-warnings",
+    "typecheck": "tsc --noEmit",
+    "check:dead-code": "knip --include files,exports,types,dependencies,cycles --treat-config-hints-as-errors",
+    "check:security": "npm audit --audit-level=high",
+    "check": "npm run lint && npm run typecheck && npm run check:dead-code",
     "check:sessions": "tsx scripts/check-real-sessions.ts",
     "capture:preview": "node scripts/capture-preview.mjs",
-    "verify": "npm run test && npm run build && npm run test:package && npm run test:ui",
+    "verify": "npm run check && npm run check:security && npm run test && npm run build && npm run check:pi && npm run test:package && npm run test:ui",
     "clean": "node scripts/clean.mjs",
-    "prepack": "npm run test && npm run build"
+    "prepare": "npm run build:pi",
+    "prepack": "npm run check && npm run check:security && npm run test && npm run build && npm run check:pi && npm run test:package",
+    "check:pi": "node scripts/check-pi-artifacts.mjs",
+    "dev:web": "tsx src/server/dev-server.ts",
+    "dev:pi:extension": "node scripts/build-extension.mjs --watch",
+    "dev:pi:web": "node scripts/build-web.mjs --watch"
   },
   "devDependencies": {
-    "@earendil-works/pi-ai": "^1.6.0",
-    "@earendil-works/pi-coding-agent": "^1.6.0",
+    "@earendil-works/pi-ai": "1.7.0",
+    "@earendil-works/pi-coding-agent": "1.7.0",
     "@fontsource/ibm-plex-mono": "^5.3.0",
     "@fontsource/ibm-plex-sans": "^5.3.0",
+    "@hfrancisla/pi-skill-tool": "0.2.7",
     "@playwright/test": "^1.65.1",
-    "@types/node": "^26.6.10",
-    "@types/react": "^19.3.1",
-    "@types/react-dom": "^19.0.2",
+    "@types/node": "^26.6.11",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.0",
+    "diff": "^9.0.0",
     "esbuild": "^0.28.2",
-    "lucide-react": "^1.80.0",
+    "knip": "^6.49.0",
+    "lucide-react": "^1.85.0",
+    "oxlint": "^1.96.0",
+    "proper-lockfile": "4.1.2",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "react-virtuoso": "^4.18.24",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
-    "vite": "^8.3.8",
+    "vite": "^8.4.0",
     "vitest": "^5.1.2"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true,
+    "protobufjs": false
+  },
+  "overrides": {
+    "cross-spawn": "7.1.2"
   }
 }

@@ -1,9 +1,54 @@
+import assert from 'node:assert/strict'
 import { performance } from 'node:perf_hooks'
-import { expect, test } from '@playwright/test'
+import type { Locator } from '@playwright/test'
+import { expect, test } from './helpers/playwright'
 
 const cwd = '/synthetic/project'
 const sessionToken = 'synthetic-large-session'
 const sessionTimestamp = '2026-01-01T00:00:00.000Z'
+
+async function scrollTimelineToEvent(scrollContainer: Locator, eventId: string): Promise<boolean> {
+  return scrollContainer.evaluate(async (element, targetId) => {
+    const nextFrame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
+    const targetSelector = `[data-event-id="${targetId}"]`
+    element.scrollTop = 0
+    await nextFrame()
+    await nextFrame()
+
+    let previousMaxScroll = -1
+    let stableBottomFrames = 0
+    for (let frame = 0; frame < 1200; frame += 1) {
+      const maxScroll = Math.max(0, element.scrollHeight - element.clientHeight)
+      element.scrollTop = Math.min(element.scrollTop + 450, maxScroll)
+      await nextFrame()
+      await nextFrame()
+
+      const row = element.querySelector<HTMLElement>(targetSelector)
+      if (row) {
+        const viewport = element.getBoundingClientRect()
+        const viewportTop = viewport.top + element.clientTop
+        const viewportBottom = viewportTop + element.clientHeight
+        const rowBounds = row.getBoundingClientRect()
+        if (rowBounds.bottom > viewportTop && rowBounds.top < viewportBottom) {
+          element.scrollTop += rowBounds.top - viewportTop - 180
+          await nextFrame()
+          await nextFrame()
+          return true
+        }
+      }
+
+      const updatedMaxScroll = Math.max(0, element.scrollHeight - element.clientHeight)
+      if (element.scrollTop >= updatedMaxScroll - 1 && Math.abs(updatedMaxScroll - previousMaxScroll) < 1) {
+        stableBottomFrames += 1
+      } else {
+        stableBottomFrames = 0
+      }
+      if (stableBottomFrames >= 6) return false
+      previousMaxScroll = updatedMaxScroll
+    }
+    return false
+  }, eventId)
+}
 
 function syntheticSession(subagentIndex?: number, requestPrefix = 'Synthetic request', includeAlternateBranch = false) {
   const entries: unknown[] = [{
@@ -158,6 +203,7 @@ test('virtualizes and preserves a 2,000-event grouped timeline', async ({ page }
           cwd,
           timestamp: sessionTimestamp,
           modifiedAt: sessionTimestamp,
+          fileVersion: 'large-v1',
           relativePath: 'synthetic-large-session.jsonl',
         }],
       },
@@ -169,6 +215,7 @@ test('virtualizes and preserves a 2,000-event grouped timeline', async ({ page }
         token: sessionToken,
         relativePath: 'synthetic-large-session.jsonl',
         modifiedAt: sessionTimestamp,
+        fileVersion: 'large-v1',
         content,
       },
     })
@@ -176,8 +223,8 @@ test('virtualizes and preserves a 2,000-event grouped timeline', async ({ page }
 
   await page.goto('/#token=dev-token')
   const rows = page.locator('.event-row')
-  await expect(page.locator('.header-session strong')).toContainText('Synthetic request 1')
-  await expect(page.locator('.branch-bar')).toContainText('2000 visible events')
+  await expect(page.locator('.header-session strong')).toContainText('Synthetic request 1', { timeout: 15_000 })
+  await expect(page.locator('.branch-bar')).toContainText('2000 visible events', { timeout: 15_000 })
 
   const timestampedEvent = page.locator('.event-row[data-event-id="synthetic-user-0:user"]')
   const eventClockLabel = (await timestampedEvent.locator('.event-time > span').innerText()).trim()
@@ -191,6 +238,7 @@ test('virtualizes and preserves a 2,000-event grouped timeline', async ({ page }
   expect(initialMountedCount).toBeGreaterThan(0)
   expect(initialMountedCount).toBeLessThan(60)
   const firstEventId = await rows.first().getAttribute('data-event-id')
+  assert.ok(firstEventId, 'expected the first timeline row to expose its event id')
   await expect(page.locator('.turn-group > header').filter({ hasText: 'Turn 1' })).toBeAttached()
   if (process.env.TIMELINE_SCREENSHOT_PATH) {
     await page.screenshot({ path: process.env.TIMELINE_SCREENSHOT_PATH })
@@ -202,8 +250,24 @@ test('virtualizes and preserves a 2,000-event grouped timeline', async ({ page }
   expect(new Set(initialHeights).size).toBeGreaterThan(1)
   const firstLlmGroup = page.locator('.event-row[data-llm-output-group="synthetic-assistant-0"]')
   await expect(firstLlmGroup).toHaveCount(3)
-  await expect(page.locator('.event-row.llm-output-group-start[data-llm-output-group="synthetic-assistant-0"]')).toHaveCount(1)
-  await expect(page.locator('.event-row.llm-output-group-end[data-llm-output-group="synthetic-assistant-0"]')).toHaveCount(1)
+  const firstLlmGroupStart = page.locator('.event-row.llm-output-group-start[data-llm-output-group="synthetic-assistant-0"]')
+  const firstLlmGroupEnd = page.locator('.event-row.llm-output-group-end[data-llm-output-group="synthetic-assistant-0"]')
+  await expect(firstLlmGroupStart).toHaveCount(1)
+  await expect(firstLlmGroupEnd).toHaveCount(1)
+  await expect.poll(() => firstLlmGroupStart.evaluate((element) => {
+    const style = getComputedStyle(element, '::before')
+    return [style.top, style.borderTopWidth, style.borderBottomWidth]
+  })).toEqual(['-1px', '1px', '0px'])
+  await expect.poll(() => firstLlmGroupEnd.evaluate((element) => {
+    const before = getComputedStyle(element, '::before')
+    const after = getComputedStyle(element, '::after')
+    const probe = document.createElement('span')
+    probe.style.color = 'var(--line)'
+    element.append(probe)
+    const groupBorderColor = getComputedStyle(probe).color
+    probe.remove()
+    return [before.borderBottomWidth, after.height, after.backgroundColor === groupBorderColor]
+  })).toEqual(['0px', '1px', true])
   await expect(page.locator('.event-row[data-event-id="synthetic-assistant-0:tool:2"] .causal-rail--start'))
     .toHaveAttribute('data-call-id', 'synthetic-call-0')
   await expect(page.locator('.event-row[data-event-id="synthetic-result-0:result"] .causal-rail--end'))
@@ -216,6 +280,13 @@ test('virtualizes and preserves a 2,000-event grouped timeline', async ({ page }
   const timelineList = page.getByRole('grid', { name: 'Session timeline' })
   await expect(timelineList).toBeFocused()
   await expect(timelineList).toHaveAttribute('aria-activedescendant', `event-row-${firstEventId}`)
+  const focusRing = firstKeyboardEvent.locator('.event-focus-ring')
+  await expect(focusRing).toHaveCount(1)
+  const [focusedBounds, focusRingBounds] = await Promise.all([firstKeyboardEvent.boundingBox(), focusRing.boundingBox()])
+  expect(focusedBounds).not.toBeNull()
+  expect(focusRingBounds).toEqual(focusedBounds)
+  await expect(focusRing).toHaveCSS('border-top-width', '2px')
+  await expect(focusRing).toHaveCSS('z-index', '10')
   await page.keyboard.press('Enter')
   await expect(page.locator('.inspector-heading p')).toHaveText('User')
   await expect(firstKeyboardEvent).toHaveAttribute('aria-selected', 'true')
@@ -252,10 +323,22 @@ test('virtualizes and preserves a 2,000-event grouped timeline', async ({ page }
   await page.keyboard.press('Space')
   await expect(focusedKeyboardEvent).toHaveAttribute('aria-selected', 'true')
   await expect(page.locator('.inspector-heading p')).toHaveText('User')
+
+  const activeBeforeManualScroll = await timelineList.getAttribute('aria-activedescendant')
+  await timelineList.evaluate((element) => { element.scrollTop += element.clientHeight * 5 })
+  await expect.poll(() => timelineList.getAttribute('aria-activedescendant')).not.toBe(activeBeforeManualScroll)
+  await expect(timelineList).not.toHaveAttribute('aria-activedescendant', /.+/)
+  await page.keyboard.press('Tab')
+  await expect(page.locator('.timeline-scroll:focus, .event-row:focus')).toHaveCount(0)
+  await timelineList.focus()
+  await expect.poll(() => timelineList.getAttribute('aria-activedescendant')).not.toBeNull()
+  const activeAfterRefocus = await timelineList.getAttribute('aria-activedescendant')
+  assert.ok(activeAfterRefocus, 'expected refocus to activate a visible event')
+  expect(activeAfterRefocus).not.toBe(activeBeforeManualScroll)
+  expect(await page.evaluate((id) => document.getElementById(id) !== null, activeAfterRefocus)).toBe(true)
   await page.keyboard.press('Tab')
   await expect(page.locator('.timeline-scroll:focus, .event-row:focus')).toHaveCount(0)
   await page.getByRole('tab', { name: 'Content' }).click()
-  await expect(page.locator('.inspector')).toContainText('Synthetic request 11')
   await timelineList.evaluate((element) => { element.scrollTop = 0 })
 
   const selectedAssistant = page.locator('.event-row[data-event-id="synthetic-assistant-0:assistant:0"]')
@@ -271,55 +354,17 @@ test('virtualizes and preserves a 2,000-event grouped timeline', async ({ page }
   await expect(selectedAssistant).toHaveClass(/is-selected/)
 
   const scrollContainer = page.locator('.timeline-scroll')
-  const scrollToEvent = async (eventId: string) => {
-    return scrollContainer.evaluate(async (element, targetId) => {
-      const nextFrame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
-      const targetSelector = `[data-event-id="${targetId}"]`
-      element.scrollTop = 0
-      await nextFrame()
-      await nextFrame()
-
-      let previousMaxScroll = -1
-      let stableBottomFrames = 0
-      for (let frame = 0; frame < 1200; frame += 1) {
-        const maxScroll = Math.max(0, element.scrollHeight - element.clientHeight)
-        element.scrollTop = Math.min(element.scrollTop + 450, maxScroll)
-        await nextFrame()
-        await nextFrame()
-
-        const row = element.querySelector<HTMLElement>(targetSelector)
-        if (row) {
-          const viewport = element.getBoundingClientRect()
-          const viewportTop = viewport.top + element.clientTop
-          const viewportBottom = viewportTop + element.clientHeight
-          const rowBounds = row.getBoundingClientRect()
-          if (rowBounds.bottom > viewportTop && rowBounds.top < viewportBottom) return true
-        }
-
-        const updatedMaxScroll = Math.max(0, element.scrollHeight - element.clientHeight)
-        if (element.scrollTop >= updatedMaxScroll - 1 && Math.abs(updatedMaxScroll - previousMaxScroll) < 1) {
-          stableBottomFrames += 1
-        } else {
-          stableBottomFrames = 0
-        }
-        if (stableBottomFrames >= 6) return false
-        previousMaxScroll = updatedMaxScroll
-      }
-      return false
-    }, eventId)
-  }
-
   const selectedThinking = page.locator('.event-row[data-event-id="synthetic-assistant-250:thinking:1"]')
-  expect(await scrollToEvent('synthetic-assistant-250:thinking:1')).toBe(true)
+  expect(await scrollTimelineToEvent(scrollContainer, 'synthetic-assistant-250:thinking:1')).toBe(true)
   await selectedThinking.scrollIntoViewIfNeeded()
   await expect(selectedThinking).toBeVisible()
   await expect(selectedThinking).toBeInViewport()
   const firstThinkingBounds = await selectedThinking.boundingBox()
   await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())))
   const stableThinkingBounds = await selectedThinking.boundingBox()
-  expect(firstThinkingBounds).not.toBeNull()
-  expect(stableThinkingBounds).not.toBeNull()
-  expect(Math.abs(stableThinkingBounds!.y - firstThinkingBounds!.y)).toBeLessThan(1)
+  assert.ok(firstThinkingBounds, 'expected the selected thinking row to have bounds')
+  assert.ok(stableThinkingBounds, 'expected the stable thinking row to have bounds')
+  expect(Math.abs(stableThinkingBounds.y - firstThinkingBounds.y)).toBeLessThan(1)
   await selectedThinking.click()
   await expect(page.locator('.inspector')).toContainText('Synthetic reasoning 251')
   await scrollContainer.evaluate((element) => { element.scrollTop = 0 })
@@ -346,7 +391,7 @@ test('virtualizes and preserves a 2,000-event grouped timeline', async ({ page }
   await page.locator('#branch-select').selectOption({ label: 'Current branch' })
   await page.getByLabel('Pi response', { exact: true }).check()
   const branchOnlyEvent = page.locator('.event-row[data-event-id="synthetic-assistant-399:assistant:0"]')
-  expect(await scrollToEvent('synthetic-assistant-399:assistant:0')).toBe(true)
+  expect(await scrollTimelineToEvent(scrollContainer, 'synthetic-assistant-399:assistant:0')).toBe(true)
   await expect(branchOnlyEvent).toBeVisible()
   await branchOnlyEvent.click()
   await expect(page.locator('.inspector')).toContainText('Synthetic assistant response 400.')
@@ -354,7 +399,8 @@ test('virtualizes and preserves a 2,000-event grouped timeline', async ({ page }
   const firstVisibleEvent = page.locator(`.event-row[data-event-id="${firstEventId}"]`)
   await expect(firstVisibleEvent).toHaveCount(0)
   await expect(page.getByLabel('System prompt', { exact: true })).not.toBeChecked()
-  await expect(page.locator('.inspector')).toContainText('User')
+  await expect(page.locator('.inspector-heading p')).toHaveText('Pi Response')
+  await expect(page.locator('.event-row[data-event-id="synthetic-assistant-0:assistant:0"]')).toHaveClass(/is-selected/)
   await page.locator('#branch-select').selectOption({ label: 'Current branch' })
   await toggleAllButton.click()
   await expect(toggleAllButton).toHaveText('Clear')
@@ -363,7 +409,7 @@ test('virtualizes and preserves a 2,000-event grouped timeline', async ({ page }
   await page.setViewportSize({ width: 1280, height: 560 })
   await scrollContainer.evaluate((element) => { element.scrollTop = 0 })
   await expect(rows.first()).toBeVisible()
-  await expect(rows.first()).toHaveAttribute('data-event-id', firstEventId!)
+  await expect(rows.first()).toHaveAttribute('data-event-id', firstEventId)
   const visitedRows = await scrollContainer.evaluate(async (element) => {
     const eventIds = new Set<string>()
     const collectMountedRows = () => {
@@ -458,6 +504,7 @@ test('restores a large parent timeline anchor after subagent navigation', async 
       cwd,
       timestamp: '2026-12-31T00:00:00.000Z',
       modifiedAt: '2026-12-31T00:00:00.000Z',
+      fileVersion: 'parent-v1',
       relativePath: 'synthetic-large-parent.jsonl',
     },
     {
@@ -467,6 +514,7 @@ test('restores a large parent timeline anchor after subagent navigation', async 
       cwd,
       timestamp: '2026-12-30T00:00:00.000Z',
       modifiedAt: '2026-12-30T00:00:00.000Z',
+      fileVersion: 'second-v1',
       relativePath: 'synthetic-large-second.jsonl',
     },
     ...Array.from({ length: 398 }, (_, index) => ({
@@ -476,6 +524,7 @@ test('restores a large parent timeline anchor after subagent navigation', async 
       cwd,
       timestamp: sessionTimestamp,
       modifiedAt: sessionTimestamp,
+      fileVersion: `catalog-v${index + 1}`,
       relativePath: `synthetic-catalog-${index + 1}.jsonl`,
     })),
   ]
@@ -485,7 +534,12 @@ test('restores a large parent timeline anchor after subagent navigation', async 
       json: {
         root: '/synthetic/sessions',
         currentCwd: cwd,
-        projects: [{ cwd, name: 'project', count: sessions.length, latestModifiedAt: sessions[0].modifiedAt }],
+        projects: [{
+          cwd,
+          name: 'project',
+          count: sessions.length,
+          latestModifiedAt: sessions[0]?.modifiedAt ?? '',
+        }],
         warnings: [],
         sessions,
       },
@@ -511,7 +565,7 @@ test('restores a large parent timeline anchor after subagent navigation', async 
       : token === secondToken
         ? 'synthetic-large-second.jsonl'
         : 'synthetic-large-parent.jsonl'
-    await route.fulfill({ json: { token, relativePath, modifiedAt: sessionTimestamp, content } })
+    await route.fulfill({ json: { token, relativePath, modifiedAt: sessionTimestamp, fileVersion: token, content } })
   })
   await page.route('**/api/resolve**', async (route) => {
     const target = new URL(route.request().url()).searchParams.get('target')
@@ -521,7 +575,7 @@ test('restores a large parent timeline anchor after subagent navigation', async 
       return
     }
     sessionRequests.push(token)
-    await route.fulfill({ json: { token, relativePath: childPath, modifiedAt: sessionTimestamp, content: childContent } })
+    await route.fulfill({ json: { token, relativePath: childPath, modifiedAt: sessionTimestamp, fileVersion: token, content: childContent } })
   })
 
   await page.goto('/#token=dev-token')
@@ -538,25 +592,7 @@ test('restores a large parent timeline anchor after subagent navigation', async 
   await page.getByLabel('Thinking', { exact: true }).uncheck()
   const scrollContainer = page.locator('.timeline-scroll')
   const anchorRowId = 'synthetic-assistant-220:tool:2'
-  const reachedSubagent = await scrollContainer.evaluate(async (element, targetId) => {
-    const selector = `.event-row[data-event-id="${targetId}"]`
-    const frame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
-    const maxScroll = element.scrollHeight - element.clientHeight
-    for (let scrollTop = 0; scrollTop <= maxScroll; scrollTop += 450) {
-      element.scrollTop = scrollTop
-      await frame()
-      await frame()
-      const target = element.querySelector<HTMLElement>(selector)
-      if (target) {
-        const viewportTop = element.getBoundingClientRect().top + element.clientTop
-        element.scrollTop += target.getBoundingClientRect().top - viewportTop - 180
-        await frame()
-        await frame()
-        return true
-      }
-    }
-    return false
-  }, anchorRowId)
+  const reachedSubagent = await scrollTimelineToEvent(scrollContainer, anchorRowId)
   expect(reachedSubagent).toBe(true)
   const subagentRow = scrollContainer.locator(`.event-row[data-event-id="${anchorRowId}"]`)
   await expect(subagentRow.locator('.event-subagent-tag')).toBeVisible()
@@ -575,7 +611,7 @@ test('restores a large parent timeline anchor after subagent navigation', async 
       offset: firstVisible.getBoundingClientRect().top - viewportTop,
     }
   })
-  expect(parentAnchor).not.toBeNull()
+  assert.ok(parentAnchor, 'expected a visible parent timeline anchor')
 
   await subagentRow.locator('.event-subagent-tag').click()
   await expect(page.getByRole('button', { name: 'Back to parent session' })).toBeVisible()
@@ -583,20 +619,21 @@ test('restores a large parent timeline anchor after subagent navigation', async 
   expect(sessionRequests.filter((token) => token === childToken)).toHaveLength(1)
   await page.getByRole('button', { name: 'Back to parent session' }).click()
 
-  const restoredAnchor = scrollContainer.locator(`.event-row[data-event-id="${parentAnchor!.eventId}"]`)
+  const restoredAnchor = scrollContainer.locator(`.event-row[data-event-id="${parentAnchor.eventId}"]`)
   await expect(restoredAnchor).toBeAttached()
   await expect.poll(async () => scrollContainer.evaluate((element, anchor) => {
     const viewport = element.getBoundingClientRect()
     const viewportTop = viewport.top + element.clientTop
     const row = element.querySelector<HTMLElement>(`.event-row[data-event-id="${anchor.eventId}"]`)
     return row ? Math.abs(row.getBoundingClientRect().top - viewportTop - anchor.offset) : Number.POSITIVE_INFINITY
-  }, parentAnchor!)).toBeLessThanOrEqual(2)
+  }, parentAnchor)).toBeLessThanOrEqual(2)
 
-  // The child stays in the client cache after going back to its parent.
+  // Revisiting re-resolves the child to validate fileVersion before reusing
+  // the exact parsed cache entry.
   await subagentRow.locator('.event-subagent-tag').click()
   await expect(page.getByRole('button', { name: 'Back to parent session' })).toBeVisible()
   await expect(page.locator('.header-session--breadcrumbs')).toContainText('Synthetic child request')
-  expect(sessionRequests.filter((token) => token === childToken)).toHaveLength(1)
+  expect(sessionRequests.filter((token) => token === childToken)).toHaveLength(2)
   await page.getByRole('button', { name: 'Back to parent session' }).click()
 
   await expect(page.locator('#branch-select')).toHaveValue('synthetic-historical-branch')

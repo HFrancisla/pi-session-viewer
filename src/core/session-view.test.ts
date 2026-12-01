@@ -1,5 +1,5 @@
+import assert from 'node:assert/strict'
 import { describe, expect, it } from 'vitest'
-import { getSystemMessageText } from '@earendil-works/pi-ai/utils/text'
 import { parseSessionJsonl } from './session-parser'
 import { buildSessionView, primaryEventForEntry } from './session-view'
 import type { ContextProjection } from './types'
@@ -21,6 +21,218 @@ function entry(id: string, parentId: string | null, timestamp: string, message: 
 }
 
 describe('buildSessionView', () => {
+  it('按字段解析实际请求观测、同分支引用、Unknown 与明确空值', () => {
+    const nativeTool = { name: 'read', description: 'native read', parameters: { type: 'object', properties: {} } }
+    const observedTool = {
+      name: 'read',
+      description: 'wire read',
+      parameters: { type: 'object', properties: { path: { type: 'string' } } },
+      request: {
+        type: 'function',
+        function: {
+          name: 'read',
+          description: 'wire read',
+          parameters: { type: 'object', properties: { path: { type: 'string' } } },
+          strict: false,
+        },
+      },
+    }
+    const observation = (
+      id: string,
+      parentId: string,
+      timestamp: string,
+      anchorEntryId: string,
+      assistantEntryId: string,
+      system: unknown,
+      tools: unknown,
+      toolSources?: unknown[],
+    ) => ({
+      type: 'custom', id, parentId, timestamp, customType: 'pi-session-viewer.observation',
+      data: {
+        schemaVersion: 2, piVersion: '1.7.0', anchorEntryId, assistantEntryId,
+        system, tools, ...(toolSources ? { toolSources } : {}),
+      },
+    })
+    const source = jsonl(
+      header,
+      entry('s', null, '2026-01-01T10:00:00.500Z', {
+        role: 'system', timestamp: 1, content: 'native prompt', toolsAdded: [nativeTool],
+      }),
+      entry('u1', 's', '2026-01-01T10:00:01.000Z', { role: 'user', content: 'one' }),
+      entry('a1', 'u1', '2026-01-01T10:00:02.000Z', {
+        role: 'assistant', content: [{ type: 'toolCall', id: 'call-1', name: 'read', arguments: {} }],
+      }),
+      observation(
+        'o1', 'a1', '2026-01-01T10:00:02.100Z', 'u1', 'a1',
+        { kind: 'value', value: [{ role: 'developer', text: 'wire prompt' }] },
+        { kind: 'value', value: [observedTool] },
+        [{ name: 'read', sourceInfo: { path: '/ext/read.ts', source: 'local' } }],
+      ),
+      entry('u2', 'o1', '2026-01-01T10:00:03.000Z', { role: 'user', content: 'two' }),
+      entry('a2', 'u2', '2026-01-01T10:00:04.000Z', { role: 'assistant', content: [{ type: 'text', text: 'two' }] }),
+      observation(
+        'o2', 'a2', '2026-01-01T10:00:04.100Z', 'u2', 'a2',
+        { kind: 'reference', entryId: 'o1' },
+        { kind: 'unknown' },
+      ),
+      entry('u3', 'o2', '2026-01-01T10:00:05.000Z', { role: 'user', content: 'three' }),
+      entry('a3', 'u3', '2026-01-01T10:00:06.000Z', { role: 'assistant', content: [{ type: 'text', text: 'three' }] }),
+      observation(
+        'o3', 'a3', '2026-01-01T10:00:06.100Z', 'u3', 'a3',
+        { kind: 'value', value: [] },
+        { kind: 'value', value: [] },
+      ),
+    )
+
+    const view = buildSessionView(parseSessionJsonl(source), 'o3')
+    const event = (entryId: string) => view.events.find(candidate => candidate.entryId === entryId && candidate.kind === 'assistant')
+      ?? view.events.find(candidate => candidate.entryId === entryId && candidate.kind === 'tool-call')
+    expect(event('a1')?.effectiveState?.prompt).toMatchObject({
+      text: 'wire prompt',
+      source: 'observation',
+      instructions: [{ role: 'developer', text: 'wire prompt' }],
+    })
+    expect(event('a1')?.effectiveState?.prompt?.composition).toEqual([
+      { kind: 'instruction', role: 'developer', text: 'wire prompt', instructionIndex: 0 },
+    ])
+    expect(event('a1')?.effectiveState?.tools?.tools).toEqual([
+      { ...observedTool, sourceInfo: { path: '/ext/read.ts', source: 'local' } },
+    ])
+    expect(view.events.find(candidate => candidate.entryId === 'a1' && candidate.kind === 'tool-call')?.toolDefinition)
+      .toEqual({ ...observedTool, sourceInfo: { path: '/ext/read.ts', source: 'local' } })
+
+    expect(event('a2')?.effectiveState?.prompt?.text).toBe('wire prompt')
+    expect(event('a2')?.effectiveState?.tools).toMatchObject({
+      source: 'native-fallback',
+      tools: [{ name: 'read', description: 'native read' }],
+    })
+    expect(event('a3')?.effectiveState?.prompt?.text).toBe('')
+    expect(event('a3')?.effectiveState?.tools?.tools).toEqual([])
+
+    const requestPromptEvents = view.events.filter(candidate =>
+      candidate.kind === 'system-prompt' && candidate.title === 'System Prompt')
+    expect(requestPromptEvents.map(candidate => candidate.content)).toEqual(['wire prompt', ''])
+    const requestToolEvents = view.events.filter(candidate =>
+      candidate.kind === 'tool-definitions' && candidate.title === 'Tool Definitions')
+    expect(requestToolEvents.map(candidate => candidate.toolDefinitions?.map(tool => tool.name))).toEqual([['read'], []])
+    const fallbackTools = view.events.find(candidate =>
+      candidate.entryId === 'a2' && candidate.kind === 'tool-definitions')
+    expect(fallbackTools).toMatchObject({
+      title: 'Pi Native Tool Definitions',
+      raw: expect.objectContaining({ type: 'message', id: 's' }),
+    })
+    expect(view.turns[0]).toMatchObject({ id: 'turn-setup', index: 0 })
+    const [setupTurn, firstUserTurn] = view.turns
+    assert.ok(setupTurn, 'expected a session setup turn')
+    assert.ok(firstUserTurn, 'expected the first user turn')
+    const firstUserEvent = firstUserTurn.events[0]
+    assert.ok(firstUserEvent, 'expected the first event in the user turn')
+    expect(setupTurn.events.map(candidate => candidate.kind)).toEqual(['system-prompt', 'tool-definitions'])
+    expect(firstUserEvent).toMatchObject({ kind: 'user', entryId: 'u1' })
+    expect(view.events.filter(candidate => candidate.entryId === 'a3').map(candidate => candidate.kind))
+      .toEqual(['system-prompt', 'tool-definitions', 'assistant'])
+  })
+
+  it('按实际请求逐分区验证，developer 角色和单个分区删除不影响其余分区', () => {
+    const source = jsonl(
+      header,
+      entry('s', null, '2026-01-01T10:00:00.500Z', {
+        role: 'system',
+        timestamp: 1,
+        content: '',
+        sections: { preamble: 'Base', docs: 'Docs', skills: 'Skills' },
+      }),
+      entry('u', 's', '2026-01-01T10:00:01.000Z', { role: 'user', content: 'go' }),
+      entry('a', 'u', '2026-01-01T10:00:02.000Z', {
+        role: 'assistant',
+        content: [{ type: 'text', text: 'done' }],
+      }),
+      {
+        type: 'custom',
+        id: 'o',
+        parentId: 'a',
+        timestamp: '2026-01-01T10:00:02.100Z',
+        customType: 'pi-session-viewer.observation',
+        data: {
+          schemaVersion: 2,
+          piVersion: '1.7.0',
+          anchorEntryId: 'u',
+          assistantEntryId: 'a',
+          system: { kind: 'value', value: [{ role: 'developer', text: 'Base\n\nSkills' }] },
+          tools: { kind: 'unknown' },
+        },
+      },
+    )
+
+    const event = buildSessionView(parseSessionJsonl(source), 'o').events
+      .find(candidate => candidate.entryId === 'a' && candidate.kind === 'assistant')
+    expect(event?.effectiveState?.prompt).toMatchObject({
+      source: 'observation',
+      instructions: [{ role: 'developer', text: 'Base\n\nSkills' }],
+    })
+    expect(event?.effectiveState?.prompt?.composition
+      .filter(part => part.kind === 'section').map(part => part.name)).toEqual(['preamble', 'skills'])
+    expect(event?.effectiveState?.prompt?.composition
+      .map(part => part.text).join('')).toBe('Base\n\nSkills')
+  })
+
+  it('损坏、未来或二级引用按字段回退原生状态，不污染另一字段的可靠观测', () => {
+    const source = jsonl(
+      header,
+      entry('s', null, '2026-01-01T10:00:00.500Z', {
+        role: 'system', timestamp: 1, content: 'native prompt',
+        toolsAdded: [{ name: 'read', description: 'native read', parameters: { type: 'object', properties: {} } }],
+      }),
+      entry('u1', 's', '2026-01-01T10:00:01.000Z', { role: 'user', content: 'one' }),
+      entry('a1', 'u1', '2026-01-01T10:00:02.000Z', { role: 'assistant', content: [{ type: 'text', text: 'one' }] }),
+      {
+        type: 'custom', id: 'o1', parentId: 'a1', timestamp: '2026-01-01T10:00:02.100Z', customType: 'pi-session-viewer.observation',
+        data: {
+          schemaVersion: 2, piVersion: '1.7.0', anchorEntryId: 'u1', assistantEntryId: 'a1',
+          system: { kind: 'value', value: [{ role: 'system', text: 'observed one' }] },
+          tools: { kind: 'unknown' },
+        },
+      },
+      entry('u2', 'o1', '2026-01-01T10:00:03.000Z', { role: 'user', content: 'two' }),
+      entry('a2', 'u2', '2026-01-01T10:00:04.000Z', { role: 'assistant', content: [{ type: 'text', text: 'two' }] }),
+      {
+        type: 'custom', id: 'o2', parentId: 'a2', timestamp: '2026-01-01T10:00:04.100Z', customType: 'pi-session-viewer.observation',
+        data: {
+          schemaVersion: 2, piVersion: '1.7.0', anchorEntryId: 'u2', assistantEntryId: 'a2',
+          system: { kind: 'reference', entryId: 'o3' },
+          tools: { kind: 'value', value: [] },
+        },
+      },
+      entry('u3', 'o2', '2026-01-01T10:00:05.000Z', { role: 'user', content: 'three' }),
+      entry('a3', 'u3', '2026-01-01T10:00:06.000Z', { role: 'assistant', content: [{ type: 'text', text: 'three' }] }),
+      {
+        type: 'custom', id: 'o3', parentId: 'a3', timestamp: '2026-01-01T10:00:06.100Z', customType: 'pi-session-viewer.observation',
+        data: {
+          schemaVersion: 2, piVersion: '1.7.0', anchorEntryId: 'u3', assistantEntryId: 'a3',
+          system: { kind: 'reference', entryId: 'o1' },
+          tools: { kind: 'unknown' },
+        },
+      },
+      entry('u4', 'o3', '2026-01-01T10:00:07.000Z', { role: 'user', content: 'four' }),
+      entry('a4', 'u4', '2026-01-01T10:00:08.000Z', { role: 'assistant', content: [{ type: 'text', text: 'four' }] }),
+      {
+        type: 'custom', id: 'o4', parentId: 'a4', timestamp: '2026-01-01T10:00:08.100Z', customType: 'pi-session-viewer.observation',
+        data: {
+          schemaVersion: 2, piVersion: '1.7.0', anchorEntryId: 'u4', assistantEntryId: 'a4',
+          system: { kind: 'reference', entryId: 'o3' },
+          tools: { kind: 'unknown' },
+        },
+      },
+    )
+
+    const view = buildSessionView(parseSessionJsonl(source), 'o4')
+    const assistant = (id: string) => view.events.find(event => event.entryId === id && event.kind === 'assistant')
+    expect(assistant('a2')?.effectiveState?.prompt).toMatchObject({ text: 'native prompt', source: 'native-fallback' })
+    expect(assistant('a2')?.effectiveState?.tools).toMatchObject({ tools: [], source: 'observation' })
+    expect(assistant('a3')?.effectiveState?.prompt).toMatchObject({ text: 'observed one', source: 'observation' })
+    expect(assistant('a4')?.effectiveState?.prompt).toMatchObject({ text: 'native prompt', source: 'native-fallback' })
+  })
+
   it('restores a linear path, pairs tool calls with results, and calculates view stats', () => {
     const source = jsonl(
       header,
@@ -76,12 +288,34 @@ describe('buildSessionView', () => {
 
   })
 
+  it('preserves Pi tool-call argument parse failures instead of showing an empty object as valid input', () => {
+    const source = jsonl(
+      header,
+      entry('u1', null, '2026-01-01T10:00:01.000Z', { role: 'user', content: 'run it' }),
+      entry('a1', 'u1', '2026-01-01T10:00:02.000Z', {
+        role: 'assistant',
+        content: [{
+          type: 'toolCall',
+          id: 'bad-args',
+          name: 'bash',
+          arguments: {},
+          argumentsError: 'Unexpected token\n\nReceived arguments:\n{"command":',
+        }],
+      }),
+    )
+
+    const call = buildSessionView(parseSessionJsonl(source, 'fixture.jsonl'))
+      .events.find((event) => event.kind === 'tool-call')
+    expect(call?.content).toContain('Arguments error:\nUnexpected token')
+    expect(call?.content).toContain('Received arguments:\n{"command":')
+  })
+
   it('counts only native entries on the selected branch and excludes Viewer coverage records', () => {
     const source = jsonl(
       header,
       entry('u1', null, '2026-01-01T10:00:01.000Z', { role: 'user', content: 'root' }),
       entry('a1', 'u1', '2026-01-01T10:00:02.000Z', { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'root answer' }] }),
-      { type: 'custom', id: 'obs', parentId: 'a1', timestamp: '2026-01-01T10:00:02.100Z', customType: 'pi-session-viewer.observation', data: { schemaVersion: 1, piVersion: '1.6.0', anchorEntryId: 'u1', assistantEntryId: 'a1' } },
+      { type: 'custom', id: 'obs', parentId: 'a1', timestamp: '2026-01-01T10:00:02.100Z', customType: 'pi-session-viewer.observation', data: { schemaVersion: 2, piVersion: '1.7.0', anchorEntryId: 'u1', assistantEntryId: 'a1', system: { kind: 'unknown' }, tools: { kind: 'unknown' } } },
       entry('u2', 'obs', '2026-01-01T10:00:03.000Z', { role: 'user', content: 'main' }),
       entry('a2', 'u2', '2026-01-01T10:00:04.000Z', { role: 'assistant', content: [{ type: 'text', text: 'main answer' }] }),
       entry('branch', 'a1', '2026-01-01T10:00:03.500Z', { role: 'user', content: 'branch' }),
@@ -94,7 +328,8 @@ describe('buildSessionView', () => {
 
   it('exposes Pi-native usage instead of inventing per-message token counts', () => {
     const usage = {
-      input: 120, output: 30, cacheRead: 400, cacheWrite: 20, totalTokens: 570,
+      input: 120, output: 30, cacheRead: 400, cacheWrite: 20, cacheWrite1h: 5,
+      reasoning: 7, imageOutput: 11, totalTokens: 570,
       cost: { input: 0.001, output: 0.002, cacheRead: 0.003, cacheWrite: 0.004, total: 0.01 },
     }
     const source = jsonl(
@@ -108,23 +343,65 @@ describe('buildSessionView', () => {
     )
     const view = buildSessionView(parseSessionJsonl(source, 'fixture.jsonl'), 'warm')
     expect(view.events.filter(event => event.entryId === 'a1').every(event => event.usage?.totalTokens === 570)).toBe(true)
-    expect(view.events.find(event => event.entryId === 'warm')?.usage?.cost.total).toBe(0.01)
+    const warm = view.events.find(event => event.entryId === 'warm')
+    expect(warm?.usage).toMatchObject({
+      cacheWrite1h: 5,
+      reasoning: 7,
+      imageOutput: 11,
+      cost: { total: 0.01 },
+    })
+    expect(warm?.content).toContain('reasoning=7, imageOutput=11')
+    expect(warm?.content).toContain('cacheWrite1h=5')
   })
 
-  it('renders native Pi system snapshots and append-only prompt/tool patches', () => {
+  it('rejects incomplete or invalid Pi-native usage instead of inventing missing values', () => {
+    const valid = {
+      input: 120, output: 30, cacheRead: 400, cacheWrite: 20, totalTokens: 570,
+      cost: { input: 0.001, output: 0.002, cacheRead: 0.003, cacheWrite: 0.004, total: 0.01 },
+    }
+    const invalidUsage = [
+      { ...valid, totalTokens: undefined },
+      { ...valid, input: -1 },
+      { ...valid, reasoning: -1 },
+      { ...valid, cost: { ...valid.cost, cacheWrite: undefined } },
+      { ...valid, cost: { ...valid.cost, total: -0.01 } },
+      { ...valid, cost: { ...valid.cost, totalFromProvider: 'yes' } },
+    ]
+
+    for (const [index, usage] of invalidUsage.entries()) {
+      const source = jsonl(
+        header,
+        entry('u1', null, '2026-01-01T10:00:01.000Z', { role: 'user', content: 'go' }),
+        entry(`a${index}`, 'u1', '2026-01-01T10:00:02.000Z', {
+          role: 'assistant',
+          stopReason: 'stop',
+          usage,
+          content: [{ type: 'text', text: 'done' }],
+        }),
+      )
+      const assistant = buildSessionView(parseSessionJsonl(source, 'fixture.jsonl'))
+        .events.find(event => event.kind === 'assistant')
+      expect(assistant?.usage).toBeUndefined()
+    }
+  })
+
+  it('缺少请求观测时只在请求槽位展示明确标识的 Pi Native fallback', () => {
     const source = jsonl(
       header,
       entry('s1', null, '2026-01-01T10:00:00.500Z', {
         role: 'system', timestamp: 1,
         content: '',
         sections: { preamble: 'You are a coding agent.', tools: '<tools>\n- read: Read files\n</tools>', optional_note: 'Remove me' },
-        toolsAdded: [{ name: 'read' }, { name: 'bash' }],
+        toolsAdded: [
+          { name: 'read', description: 'Read files', parameters: {} },
+          { name: 'bash', description: 'Run commands', parameters: {} },
+        ],
       }),
       entry('u1', 's1', '2026-01-01T10:00:01.000Z', { role: 'user', content: 'First turn' }),
       entry('s2', 'u1', '2026-01-01T10:00:01.500Z', {
         role: 'system', timestamp: 2, content: '',
         sections: { addendum: 'Never delete files.', optional_note: null },
-        toolsAdded: [{ name: 'grep' }],
+        toolsAdded: [{ name: 'grep', description: 'Search text', parameters: {} }],
         toolsRemoved: [{ name: 'obsolete_tool' }],
       }),
       entry('a1', 's2', '2026-01-01T10:00:02.000Z', {
@@ -134,18 +411,14 @@ describe('buildSessionView', () => {
     )
 
     const events = buildSessionView(parseSessionJsonl(source)).events
-    const initial = events.find((event) => event.title === 'Pi system context snapshot')
-    const update = events.find((event) => event.title === 'Pi system context update')
-
-    expect(initial?.content).toBe('You are a coding agent.\n\n<tools>\n- read: Read files\n</tools>\n\nRemove me')
-    expect(update?.summary).toContain('2 prompt section changes')
-    expect(update?.content).toBe('You are a coding agent.\n\n<tools>\n- read: Read files\n</tools>\n\nNever delete files.')
-    for (const event of [initial, update]) {
-      expect(event?.content).toBe(getSystemMessageText(event!.persistedState!.message))
-    }
-    expect(events.find(event => event.entryId === 's1' && event.kind === 'tool-definitions')?.content).toContain('"name": "read"')
-    expect(events.find(event => event.entryId === 's2' && event.kind === 'tool-definitions')?.content).toContain('"name": "grep"')
-    expect(events.some((event) => event.title === 'System prompt unrecorded')).toBe(false)
+    const prompt = events.find((event) => event.entryId === 'a1' && event.kind === 'system-prompt')
+    const tools = events.find((event) => event.entryId === 'a1' && event.kind === 'tool-definitions')
+    expect(prompt).toMatchObject({ title: 'Pi Native Prompt' })
+    expect(prompt?.effectiveState?.prompt?.source).toBe('native-fallback')
+    expect(tools).toMatchObject({ title: 'Pi Native Tool Definitions' })
+    expect(tools?.effectiveState?.tools?.source).toBe('native-fallback')
+    expect(events.find((event) => event.entryId === 'a1' && event.kind === 'assistant')?.toolDefinition).toBeUndefined()
+    expect(events.some((event) => ['s1', 's2'].includes(event.entryId))).toBe(false)
   })
 
   it('keeps historical leaves and builds the requested branch', () => {
@@ -381,7 +654,9 @@ describe('buildSessionView', () => {
       ['scout', '--project--/subagent-artifacts/11111111-1111-4111-8111-111111111111_scout_transcript.jsonl'],
       ['delegate', '--project--/subagent-artifacts/22222222-2222-4222-8222-222222222222_delegate_transcript.jsonl'],
     ])
-    expect(callEvent?.subagent).toMatchObject({ runId: childRuns[0].runId, sessionName: 'inspect-readme' })
+    const firstChildRun = childRuns[0]
+    assert.ok(firstChildRun, 'expected the scout child run')
+    expect(callEvent?.subagent).toMatchObject({ runId: firstChildRun.runId, sessionName: 'inspect-readme' })
     expect(resultEvent?.subagent).toBeUndefined()
     expect(resultEvent?.subagents).toBeUndefined()
   })
@@ -651,7 +926,7 @@ describe('buildSessionView', () => {
       parentId: 'u1',
       timestamp: '2026-01-01T10:00:02.000Z',
       targetId: 'u1',
-      replacement: 'Final prompt text',
+      replacement: { content: 'Final prompt text' },
     }
     const view = buildSessionView(parseSessionJsonl(jsonl(header, userMessage, edit)))
     const editEvent = view.events.find((e) => e.kind === 'system' && e.title === 'Context Edit')
@@ -681,12 +956,17 @@ describe('buildSessionView', () => {
   })
 })
 
-describe('buildSessionView: what the model actually received', () => {
+describe('buildSessionView: persisted model-context projection', () => {
   const source = jsonl(
     header,
     entry('u1', null, '2026-01-01T10:00:01.000Z', { role: 'user', content: 'First prompt' }),
     entry('a1', 'u1', '2026-01-01T10:00:02.000Z', { role: 'assistant', content: [{ type: 'text', text: 'First answer' }] }),
-    entry('u2', 'a1', '2026-01-01T10:00:03.000Z', { role: 'user', content: 'Second prompt' }),
+    { type: 'custom', id: 'o1', parentId: 'a1', timestamp: '2026-01-01T10:00:02.100Z', customType: 'pi-session-viewer.observation', data: {
+      schemaVersion: 2, piVersion: '1.7.0', anchorEntryId: 'u1', assistantEntryId: 'a1',
+      system: { kind: 'value', value: [{ role: 'system', text: 'Observed prompt' }] },
+      tools: { kind: 'value', value: [] },
+    } },
+    entry('u2', 'o1', '2026-01-01T10:00:03.000Z', { role: 'user', content: 'Second prompt' }),
   )
 
   it('marks the events a projection excludes and leaves the rest alone', () => {
@@ -704,10 +984,14 @@ describe('buildSessionView: what the model actually received', () => {
 
     const u1 = view.events.find((e) => e.entryId === 'u1' && e.kind === 'user')
     const a1 = view.events.find((e) => e.entryId === 'a1' && e.kind === 'assistant')
+    const requestState = view.events.filter((e) => e.entryId === 'a1'
+      && (e.kind === 'system-prompt' || e.kind === 'tool-definitions'))
     const u2 = view.events.find((e) => e.entryId === 'u2' && e.kind === 'user')
 
     expect(u1?.contextExclusion).toEqual({ state: 'omitted' })
     expect(a1?.contextExclusion).toEqual({ state: 'not-in-context' })
+    expect(requestState).toHaveLength(2)
+    expect(requestState.every((event) => event.contextExclusion === undefined)).toBe(true)
     expect(u2?.contextExclusion).toBeUndefined()
   })
 
@@ -724,8 +1008,14 @@ describe('buildSessionView: what the model actually received', () => {
     }
     const turns = buildSessionView(parsed, 'u2', projection).turns
 
-    expect(turns[0].contextExcludedCount).toBe(2)
-    expect(turns[1].contextExcludedCount).toBeUndefined()
+    const [setupTurn, excludedTurn, finalTurn] = turns
+    assert.ok(setupTurn, 'expected a setup turn')
+    assert.ok(excludedTurn, 'expected the turn with excluded entries')
+    assert.ok(finalTurn, 'expected the final turn')
+    expect(setupTurn.id).toBe('turn-setup')
+    expect(setupTurn.contextExcludedCount).toBeUndefined()
+    expect(excludedTurn.contextExcludedCount).toBe(2)
+    expect(finalTurn.contextExcludedCount).toBeUndefined()
   })
 
   it('marks nothing when no projection was provided', () => {
@@ -734,6 +1024,21 @@ describe('buildSessionView: what the model actually received', () => {
 
     expect(view.events.every((e) => !e.contextExclusion)).toBe(true)
     expect(view.turns.every((t) => !t.contextExcludedCount)).toBe(true)
+  })
+
+  it('不会把原型链同名 entry id 误判为上下文排除项', () => {
+    const parsed = parseSessionJsonl(jsonl(
+      header,
+      entry('constructor', null, '2026-01-01T10:00:01.000Z', { role: 'user', content: 'Prototype-safe entry' }),
+    ))
+    const view = buildSessionView(parsed, 'constructor', {
+      leafId: 'constructor',
+      messageCount: 1,
+      contextEntryCount: 1,
+      excluded: {},
+    })
+
+    expect(view.events.find((event) => event.entryId === 'constructor')?.contextExclusion).toBeUndefined()
   })
 })
 
@@ -764,7 +1069,7 @@ describe('buildSessionView: the two ends of a context edit', () => {
     },
   )
 
-  it('links the edit to its target and names what else it removed', () => {
+  it('links the edit to its single target', () => {
     const parsed = parseSessionJsonl(withEdit)
     const projection: ContextProjection = {
       leafId: 'e1',
@@ -772,7 +1077,6 @@ describe('buildSessionView: the two ends of a context edit', () => {
       contextEntryCount: 1,
       excluded: {
         a1: { state: 'omitted', editId: 'e1' },
-        r1: { state: 'omitted', editId: 'e1' },
       },
     }
     const view = buildSessionView(parsed, 'e1', projection)
@@ -781,12 +1085,10 @@ describe('buildSessionView: the two ends of a context edit', () => {
     expect(editEvent?.contextEdit).toEqual({
       targetEntryId: 'a1',
       targetOnBranch: true,
-      affectedEntryIds: ['a1', 'r1'],
     })
     expect(editEvent?.content).toContain('Target: a1')
     expect(editEvent?.content).toContain('Call bash')
     expect(editEvent?.content).toContain('omitted from model context')
-    expect(editEvent?.content).toContain('Also removed from model context: a1, r1')
   })
 
   it('reports a target that is not on the shown branch instead of guessing', () => {
@@ -814,7 +1116,6 @@ describe('buildSessionView: the two ends of a context edit', () => {
     expect(editEvent?.contextEdit).toEqual({
       targetEntryId: 'nonexistent-entry',
       targetOnBranch: false,
-      affectedEntryIds: [],
     })
     expect(editEvent?.content).toContain('(not on this branch)')
   })
@@ -828,7 +1129,7 @@ describe('buildSessionView: the two ends of a context edit', () => {
         parentId: 'r1',
         timestamp: '2026-01-01T10:00:04.000Z',
         targetId: 'a1',
-        replacement: 'Alternative answer',
+        replacement: { content: 'Alternative answer' },
       },
     )
     const parsed = parseSessionJsonl(replaced)
@@ -864,5 +1165,23 @@ describe('primaryEventForEntry', () => {
     const a1Events = view.events.filter((e) => e.entryId === 'a1')
     const primary = primaryEventForEntry(a1Events)
     expect(primary?.kind).toBe('assistant')
+  })
+})
+
+describe('buildSessionView: unknown event metadata', () => {
+  it('原型链同名的未知事件类型仍按未知事件展示', () => {
+    const parsed = parseSessionJsonl(jsonl(
+      header,
+      {
+        type: 'constructor',
+        id: 'unknown-1',
+        parentId: null,
+        timestamp: '2026-01-01T10:00:01.000Z',
+        data: { note: 'unknown' },
+      },
+    ))
+
+    expect(buildSessionView(parsed).events.find((event) => event.entryId === 'unknown-1')?.title)
+      .toBe('Unknown event: constructor')
   })
 })

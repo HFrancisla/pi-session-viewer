@@ -1,6 +1,8 @@
 import { allEventKinds, defaultEventKinds } from '../core/event-kinds'
+import { normalizePath } from '../core/path'
 import { getSessionTitle } from '../core/session-parser'
 import { buildSessionView, primaryEventForEntry } from '../core/session-view'
+import { ownRecordValue } from '../core/value'
 import type {
   ContextProjection,
   EventKind,
@@ -14,7 +16,7 @@ import type {
   TimelineEvent,
   TimelineTurn,
 } from '../core/types'
-import { sessionCacheKey, type CachedSession, type SessionCache } from './session-cache'
+import { estimateCachedSessionBytes, sessionCacheKey, type CachedSession, type SessionCache } from './session-cache'
 
 interface ImportedSessionSource<FileHandle = unknown> {
   name: string
@@ -32,7 +34,7 @@ interface SessionViewViewport {
 }
 
 type SessionViewSource<FileHandle = unknown> =
-  | { kind: 'server'; token: string; modifiedAt: string }
+  | { kind: 'server'; token: string; fileVersion: string }
   | { kind: 'file'; imported: ImportedSessionSource<FileHandle> }
 
 interface ActiveSessionView<FileHandle = unknown> {
@@ -55,7 +57,7 @@ type SessionViewError =
   | { code: 'missing-token' }
   | { code: 'invalid-session' }
   | { code: 'subagent-transcript-only' }
-  | { code: 'operation-failed' }
+  | { code: 'operation-failed'; message?: string }
 
 interface SessionNavigationFrame<FileHandle = unknown> {
   token: string | null
@@ -118,8 +120,8 @@ type SessionViewIntent<FileHandle = unknown> =
   | { type: 'dismiss-load-error' }
 
 interface SessionViewControllerDependencies<FileHandle = unknown> {
-  readServerSession(token: string): Promise<SessionFileResponse>
-  resolveSubagent(targetFile: string, parentRelative?: string): Promise<SessionFileResponse>
+  readServerSession(token: string, signal?: AbortSignal): Promise<SessionFileResponse>
+  resolveSubagent(targetFile: string, parentRelative?: string, signal?: AbortSignal): Promise<SessionFileResponse>
   readImportedFile(source: ImportedSessionSource<FileHandle>): Promise<string>
   refreshCatalog(): Promise<SessionListResponse | null>
   cache: SessionCache
@@ -143,8 +145,13 @@ interface RememberedSessionView {
   viewport: SessionViewViewport
 }
 
-function failed(): SessionViewError {
-  return { code: 'operation-failed' }
+function failed(error?: unknown): SessionViewError {
+  const message = error instanceof Error
+    ? error.message
+    : typeof error === 'object' && error !== null && 'message' in error && typeof error.message === 'string'
+      ? error.message
+      : undefined
+  return message ? { code: 'operation-failed', message } : { code: 'operation-failed' }
 }
 
 function parsedIsSession(parsed: ParsedSession): boolean {
@@ -167,6 +174,20 @@ function enableEventKind(enabledKinds: ReadonlySet<EventKind>, kind: EventKind):
   return next
 }
 
+function initialSessionForCatalog(
+  payload: SessionListResponse,
+  preferredCwd: string | null,
+): SessionListItem | undefined {
+  if (preferredCwd) {
+    const normalizedCwd = normalizePath(preferredCwd)
+    const matching = payload.sessions.find((session) => normalizePath(session.cwd) === normalizedCwd)
+    if (matching) return matching
+  }
+  return payload.initialSessionToken
+    ? payload.sessions.find((session) => session.token === payload.initialSessionToken) ?? payload.sessions[0]
+    : payload.sessions[0]
+}
+
 function activeView(
   parsed: ParsedSession,
   contextProjections: Record<string, ContextProjection> | null,
@@ -176,7 +197,7 @@ function activeView(
   const selectedLeafId = leafId && parsed.branches.some((branch) => branch.leafId === leafId)
     ? leafId
     : parsed.currentLeafId
-  const projection = selectedLeafId ? contextProjections?.[selectedLeafId] : undefined
+  const projection = selectedLeafId ? ownRecordValue(contextProjections, selectedLeafId) : undefined
   return {
     leafId: selectedLeafId,
     view: buildView(parsed, selectedLeafId, projection),
@@ -184,10 +205,14 @@ function activeView(
   }
 }
 
-function selectedEventFor(view: SessionView, requestedEventId: string | null): string | null {
+function selectedEventFor(
+  view: SessionView,
+  requestedEventId: string | null,
+  enabledKinds: ReadonlySet<EventKind>,
+): string | null {
   return requestedEventId && view.events.some((event) => event.id === requestedEventId)
     ? requestedEventId
-    : view.events[0]?.id ?? null
+    : view.events.find((event) => enabledKinds.has(event.kind))?.id ?? view.events[0]?.id ?? null
 }
 
 function reconcile(
@@ -195,6 +220,7 @@ function reconcile(
   projections: Record<string, ContextProjection> | null,
   requestedLeafId: string | null,
   requestedEventId: string | null,
+  enabledKinds: ReadonlySet<EventKind>,
   buildView: (parsed: ParsedSession, leafId?: string | null, projection?: ContextProjection) => SessionView,
 ) {
   const selected = activeView(parsed, projections, requestedLeafId, buildView)
@@ -202,20 +228,20 @@ function reconcile(
     selectedLeafId: selected.leafId,
     view: selected.view,
     contextProjection: selected.projection,
-    selectedEventId: selectedEventFor(selected.view, requestedEventId),
+    selectedEventId: selectedEventFor(selected.view, requestedEventId, enabledKinds),
   }
 }
 
 function cachedSession<FileHandle>(
   token: string,
-  modifiedAt: string,
+  fileVersion: string,
   cached: CachedSession,
   metadata: SessionListItem,
 ): ActiveSessionView<FileHandle> {
   return {
     token,
     metadata,
-    source: { kind: 'server', token, modifiedAt },
+    source: { kind: 'server', token, fileVersion },
     parsed: cached.parsed,
     contextProjections: cached.contextProjections,
   }
@@ -224,15 +250,17 @@ function cachedSession<FileHandle>(
 function rememberSession(
   cache: SessionCache,
   token: string,
+  fileVersion: string,
   modifiedAt: string,
-  content: string,
+  sourceTextLength: number,
   parsed: ParsedSession,
   contextProjections: Record<string, ContextProjection> | null,
 ): void {
-  cache.remember(sessionCacheKey(token, modifiedAt), {
+  cache.remember({
     token,
     modifiedAt,
-    content,
+    fileVersion,
+    estimatedBytes: estimateCachedSessionBytes(sourceTextLength, parsed, contextProjections),
     parsed,
     contextProjections,
   })
@@ -243,11 +271,13 @@ function computeFullJsonlPath<FileHandle>(
   sessionRoot: string,
 ): string {
   if (!active) return ''
-  const importedName = active.source.kind === 'file' ? active.source.imported.name : ''
-  const rel = active.metadata?.relativePath || active.parsed.sourceName || importedName || ''
+  // 浏览器 File 对象不会提供可信的来源绝对路径，不能把本地导入文件名
+  // 与无关的服务端会话根目录拼成一个虚假的“完整路径”。
+  if (active.source.kind === 'file') return ''
+  const rel = normalizePath(active.metadata?.relativePath || active.parsed.sourceName || '')
   if (!rel) return ''
-  if (rel.startsWith('/') || !sessionRoot) return rel
-  const cleanRoot = sessionRoot.replace(/\/+$/, '')
+  if (rel.startsWith('/') || /^[A-Za-z]:\//u.test(rel) || !sessionRoot) return rel
+  const cleanRoot = normalizePath(sessionRoot).replace(/\/+$/, '')
   const cleanRel = rel.replace(/^\/+/, '')
   return `${cleanRoot}/${cleanRel}`
 }
@@ -257,17 +287,26 @@ function deriveSnapshot<FileHandle>(
     SessionViewSnapshot<FileHandle>,
     'visibleTurns' | 'selectedEvent' | 'sessionTitle' | 'fullJsonlPath'
   >,
+  previous?: SessionViewSnapshot<FileHandle>,
 ): SessionViewSnapshot<FileHandle> {
-  const selectedEvent = base.view && base.selectedEventId
-    ? base.view.events.find((event) => event.id === base.selectedEventId) ?? null
-    : null
-  const visibleTurns: TimelineTurn[] = base.view
-    ? base.view.turns
-        .map((turn) => ({ ...turn, events: turn.events.filter((event) => base.enabledKinds.has(event.kind)) }))
-        .filter((turn) => turn.events.length > 0)
-    : []
-  const sessionTitle = base.active ? getSessionTitle(base.active.parsed) : null
-  const fullJsonlPath = computeFullJsonlPath(base.active, base.catalog.root)
+  const selectedEvent = previous?.view === base.view && previous.selectedEventId === base.selectedEventId
+    ? previous.selectedEvent
+    : base.view && base.selectedEventId
+      ? base.view.events.find((event) => event.id === base.selectedEventId) ?? null
+      : null
+  const visibleTurns: TimelineTurn[] = previous?.view === base.view && previous.enabledKinds === base.enabledKinds
+    ? previous.visibleTurns
+    : base.view
+      ? base.view.turns
+          .map((turn) => ({ ...turn, events: turn.events.filter((event) => base.enabledKinds.has(event.kind)) }))
+          .filter((turn) => turn.events.length > 0)
+      : []
+  const sessionTitle = previous && previous.active?.parsed === base.active?.parsed
+    ? previous.sessionTitle
+    : base.active ? getSessionTitle(base.active.parsed) : null
+  const fullJsonlPath = previous?.active === base.active && previous.catalog.root === base.catalog.root
+    ? previous.fullJsonlPath
+    : computeFullJsonlPath(base.active, base.catalog.root)
 
   return {
     ...base,
@@ -306,7 +345,9 @@ export function createSessionViewController<FileHandle = unknown>(
     },
   })
   let latestSessionChange = 0
+  let latestCatalogLoad = 0
   let restoreKey = 0
+  let activeSessionRequest: AbortController | null = null
   const listeners = new Set<() => void>()
   const rememberedViewports = new Map<string, RememberedSessionView>()
 
@@ -316,7 +357,7 @@ export function createSessionViewController<FileHandle = unknown>(
       'visibleTurns' | 'selectedEvent' | 'sessionTitle' | 'fullJsonlPath'
     >,
   ) => {
-    snapshot = deriveSnapshot(next)
+    snapshot = deriveSnapshot(next, snapshot)
     for (const listener of listeners) listener()
   }
 
@@ -325,12 +366,44 @@ export function createSessionViewController<FileHandle = unknown>(
   }
 
   const beginSessionChange = (): number => {
+    activeSessionRequest?.abort()
+    activeSessionRequest = null
     const sequence = ++latestSessionChange
     update({ loading: true, loadError: null, actionError: null })
     return sequence
   }
 
   const isLatest = (sequence: number) => sequence === latestSessionChange
+
+  const runSessionRequest = async <T>(
+    sequence: number,
+    request: (signal: AbortSignal) => Promise<T>,
+  ): Promise<T> => {
+    if (!isLatest(sequence)) throw new DOMException('Session request superseded.', 'AbortError')
+    const controller = new AbortController()
+    activeSessionRequest = controller
+    try {
+      return await request(controller.signal)
+    } finally {
+      if (activeSessionRequest === controller) activeSessionRequest = null
+    }
+  }
+
+  const beginCatalogLoad = (): number => {
+    const sequence = ++latestCatalogLoad
+    update({ catalog: { ...snapshot.catalog, loading: true } })
+    return sequence
+  }
+
+  const applyLatestCatalog = (
+    sequence: number,
+    payload: SessionListResponse | null,
+    error?: unknown,
+  ): boolean => {
+    if (sequence !== latestCatalogLoad) return false
+    applyCatalog(payload, error)
+    return true
+  }
 
   const makeRestore = (
     eventId: string | null,
@@ -339,8 +412,8 @@ export function createSessionViewController<FileHandle = unknown>(
     revealEventKind = false,
   ): SessionViewRestoreIntent => ({
     eventId,
-    scrollTop,
-    anchor: anchor ?? undefined,
+    ...(scrollTop !== undefined ? { scrollTop } : {}),
+    ...(anchor ? { anchor } : {}),
     revealEventKind,
     key: ++restoreKey,
   })
@@ -361,7 +434,14 @@ export function createSessionViewController<FileHandle = unknown>(
     restoreIntent: SessionViewRestoreIntent | null,
     navigation: readonly SessionNavigationFrame<FileHandle>[] = snapshot.navigation,
   ) => {
-    const selected = reconcile(active.parsed, active.contextProjections, requestedLeafId, requestedEventId, buildView)
+    const selected = reconcile(
+      active.parsed,
+      active.contextProjections,
+      requestedLeafId,
+      requestedEventId,
+      snapshot.enabledKinds,
+      buildView,
+    )
     publish({
       ...snapshot,
       active,
@@ -377,32 +457,32 @@ export function createSessionViewController<FileHandle = unknown>(
   const dispatchOpen = async (session: SessionListItem) => {
     const sequence = beginSessionChange()
     try {
-      const key = sessionCacheKey(session.token, session.modifiedAt)
+      const key = sessionCacheKey(session.token, session.fileVersion)
       const cached = dependencies.cache.recall(key)
       let active: ActiveSessionView<FileHandle>
       if (cached) {
-        active = cachedSession(session.token, session.modifiedAt, cached, session)
+        active = cachedSession(session.token, session.fileVersion, cached, session)
       } else {
-        const payload = await dependencies.readServerSession(session.token)
+        const payload = await runSessionRequest(sequence, signal => dependencies.readServerSession(session.token, signal))
         if (!isLatest(sequence)) return
         const parsed = parsePiSession(dependencies.parseSession, payload.content, payload.relativePath)
         const contextProjections = payload.contextProjections ?? null
-        const metadata = { ...session, modifiedAt: payload.modifiedAt, relativePath: payload.relativePath }
+        const metadata = { ...session, modifiedAt: payload.modifiedAt, fileVersion: payload.fileVersion, relativePath: payload.relativePath }
         active = {
           token: session.token,
           metadata,
-          source: { kind: 'server', token: session.token, modifiedAt: payload.modifiedAt },
+          source: { kind: 'server', token: session.token, fileVersion: payload.fileVersion },
           parsed,
           contextProjections,
         }
-        rememberSession(dependencies.cache, session.token, payload.modifiedAt, payload.content, parsed, contextProjections)
+        rememberSession(dependencies.cache, session.token, payload.fileVersion, payload.modifiedAt, payload.content.length, parsed, contextProjections)
       }
       if (!isLatest(sequence)) return
       requirePiSession(active.parsed)
       commit(active, active.parsed.currentLeafId, null, makeRestore(null, 0), [])
     } catch (error) {
       if (!isLatest(sequence)) return
-      update({ loading: false, loadError: isControllerError(error) ? error : failed() })
+      update({ loading: false, loadError: isControllerError(error) ? error : failed(error) })
     }
   }
 
@@ -422,7 +502,7 @@ export function createSessionViewController<FileHandle = unknown>(
       commit(active, parsed.currentLeafId, null, makeRestore(null, 0), [])
     } catch (error) {
       if (!isLatest(sequence)) return
-      update({ loading: false, loadError: isControllerError(error) ? error : failed() })
+      update({ loading: false, loadError: isControllerError(error) ? error : failed(error) })
     }
   }
 
@@ -438,6 +518,9 @@ export function createSessionViewController<FileHandle = unknown>(
       return
     }
     if (payload) {
+      const selectedProjectCwd = snapshot.catalog.selectedProjectCwd
+      const selectedProjectStillExists = selectedProjectCwd !== null
+        && payload.projects.some((project) => normalizePath(project.cwd) === normalizePath(selectedProjectCwd))
       update({
         catalog: {
           ...snapshot.catalog,
@@ -446,6 +529,7 @@ export function createSessionViewController<FileHandle = unknown>(
           root: payload.root,
           warnings: payload.warnings,
           currentCwd: snapshot.catalog.currentCwd ?? payload.currentCwd ?? null,
+          selectedProjectCwd: selectedProjectStillExists ? selectedProjectCwd : null,
           loading: false,
         },
       })
@@ -460,21 +544,19 @@ export function createSessionViewController<FileHandle = unknown>(
   }
 
   const dispatchLoadCatalog = async (autoOpen = false) => {
-    update({ catalog: { ...snapshot.catalog, loading: true } })
+    const catalogSequence = beginCatalogLoad()
     let payload: SessionListResponse | null = null
     try {
       payload = await dependencies.refreshCatalog()
-      applyCatalog(payload)
+      if (!applyLatestCatalog(catalogSequence, payload)) return
     } catch (error) {
-      applyCatalog(null, error)
+      applyLatestCatalog(catalogSequence, null, error)
       return
     }
 
     if (autoOpen && payload && payload.sessions.length > 0) {
       if (!snapshot.active && !snapshot.loading) {
-        const initialSession = payload.initialSessionToken
-          ? payload.sessions.find((s) => s.token === payload.initialSessionToken)
-          : payload.sessions[0]
+        const initialSession = initialSessionForCatalog(payload, snapshot.catalog.currentCwd)
         if (initialSession) {
           await dispatchOpen(initialSession)
         }
@@ -485,7 +567,7 @@ export function createSessionViewController<FileHandle = unknown>(
   const dispatchRefresh = async (viewport?: SessionViewViewport | null) => {
     const sequence = beginSessionChange()
     const activeAtStart = snapshot.active
-    update({ catalog: { ...snapshot.catalog, loading: true } })
+    const catalogSequence = beginCatalogLoad()
 
     let catalogError: unknown = null
     const catalogPromise = Promise.resolve()
@@ -497,12 +579,10 @@ export function createSessionViewController<FileHandle = unknown>(
 
     if (!activeAtStart) {
       const catalog = await catalogPromise
+      const catalogIsCurrent = applyLatestCatalog(catalogSequence, catalog, catalogError)
       if (!isLatest(sequence)) return
-      applyCatalog(catalog, catalogError)
-      if (!snapshot.active && catalog && catalog.sessions.length > 0) {
-        const initial = catalog.initialSessionToken
-          ? catalog.sessions.find((s) => s.token === catalog.initialSessionToken)
-          : catalog.sessions[0]
+      if (catalogIsCurrent && !snapshot.active && catalog && catalog.sessions.length > 0) {
+        const initial = initialSessionForCatalog(catalog, snapshot.catalog.currentCwd)
         if (initial) {
           await dispatchOpen(initial)
           return
@@ -518,11 +598,18 @@ export function createSessionViewController<FileHandle = unknown>(
           dependencies.readImportedFile(activeAtStart.source.imported),
           catalogPromise,
         ])
+        applyLatestCatalog(catalogSequence, fetchedCatalog, catalogError)
         if (!isLatest(sequence)) return
-        applyCatalog(fetchedCatalog, catalogError)
         const parsed = parsePiSession(dependencies.parseSession, content, activeAtStart.source.imported.name)
         const active = { ...activeAtStart, parsed }
-        const selected = reconcile(parsed, null, snapshot.selectedLeafId, snapshot.selectedEventId, buildView)
+        const selected = reconcile(
+          parsed,
+          null,
+          snapshot.selectedLeafId,
+          snapshot.selectedEventId,
+          snapshot.enabledKinds,
+          buildView,
+        )
         const restoreIntent = makeRestore(selected.selectedEventId, viewport?.scrollTop, viewport?.anchor)
         commit(active, selected.selectedLeafId, selected.selectedEventId, restoreIntent)
         return
@@ -531,38 +618,50 @@ export function createSessionViewController<FileHandle = unknown>(
       const serverSource = activeAtStart.source
       if (serverSource.kind !== 'server') throw new Error('Unsupported Session source')
       const catalog = await catalogPromise
+      const catalogIsCurrent = applyLatestCatalog(catalogSequence, catalog, catalogError)
       if (!isLatest(sequence)) return
-      applyCatalog(catalog, catalogError)
 
-      const listedMetadata = catalog?.sessions.find((item) => item.token === serverSource.token)
-      if (listedMetadata && listedMetadata.modifiedAt === serverSource.modifiedAt) {
+      const listedMetadata = catalogIsCurrent
+        ? catalog?.sessions.find((item) => item.token === serverSource.token)
+        : undefined
+      if (listedMetadata && listedMetadata.fileVersion === serverSource.fileVersion) {
         publish({ ...snapshot, active: { ...activeAtStart, metadata: listedMetadata }, loading: false, loadError: null })
         return
       }
 
-      const payload = await dependencies.readServerSession(serverSource.token)
+      const payload = await runSessionRequest(sequence, signal => dependencies.readServerSession(serverSource.token, signal))
       if (!isLatest(sequence)) return
       const parsed = parsePiSession(dependencies.parseSession, payload.content, payload.relativePath)
       const contextProjections = payload.contextProjections ?? null
+      const previousMetadata = listedMetadata ?? activeAtStart.metadata
+      if (!previousMetadata) throw new Error('Server session metadata is unavailable.')
       const metadata = {
-        ...(listedMetadata ?? activeAtStart.metadata!),
+        ...previousMetadata,
         modifiedAt: payload.modifiedAt,
+        fileVersion: payload.fileVersion,
         relativePath: payload.relativePath,
       }
       const active: ActiveSessionView<FileHandle> = {
         token: serverSource.token,
         metadata,
-        source: { kind: 'server', token: serverSource.token, modifiedAt: payload.modifiedAt },
+        source: { kind: 'server', token: serverSource.token, fileVersion: payload.fileVersion },
         parsed,
         contextProjections,
       }
-      rememberSession(dependencies.cache, serverSource.token, payload.modifiedAt, payload.content, parsed, contextProjections)
-      const selected = reconcile(parsed, contextProjections, snapshot.selectedLeafId, snapshot.selectedEventId, buildView)
+      rememberSession(dependencies.cache, serverSource.token, payload.fileVersion, payload.modifiedAt, payload.content.length, parsed, contextProjections)
+      const selected = reconcile(
+        parsed,
+        contextProjections,
+        snapshot.selectedLeafId,
+        snapshot.selectedEventId,
+        snapshot.enabledKinds,
+        buildView,
+      )
       const restoreIntent = makeRestore(selected.selectedEventId, viewport?.scrollTop, viewport?.anchor)
       commit(active, selected.selectedLeafId, selected.selectedEventId, restoreIntent)
     } catch (error) {
       if (!isLatest(sequence)) return
-      update({ loading: false, loadError: isControllerError(error) ? error : failed() })
+      update({ loading: false, loadError: isControllerError(error) ? error : failed(error) })
     }
   }
 
@@ -574,49 +673,38 @@ export function createSessionViewController<FileHandle = unknown>(
     const parent = snapshot.active
     if (!parent) return
     const sequence = beginSessionChange()
-    const parentFrame = createFrame(snapshot, viewport, sourceEventId)
+    const parentFrame = createFrame(parent, snapshot, viewport, sourceEventId)
 
     try {
       const parentRelative = parent.metadata?.relativePath ?? parent.parsed.sourceName
-      let token: string
-      let relativePath: string
-      let modifiedAt: string
+      const payload = await runSessionRequest(
+        sequence,
+        signal => dependencies.resolveSubagent(reference.targetFile, parentRelative, signal),
+      )
+      if (!isLatest(sequence)) return
+
+      const token = payload.token
+      const relativePath = payload.relativePath
+      const modifiedAt = payload.modifiedAt
+      const fileVersion = payload.fileVersion
+      const cached = dependencies.cache.recall(sessionCacheKey(token, fileVersion))
       let parsed: ParsedSession
       let contextProjections: Record<string, ContextProjection> | null
-
-      const cached = dependencies.cache.recallByToken(reference.token)
       if (cached && parsedIsSession(cached.parsed)) {
-        token = cached.token
-        relativePath = cached.parsed.sourceName
-        modifiedAt = cached.modifiedAt
         parsed = cached.parsed
         contextProjections = cached.contextProjections
       } else {
-        const payload = await dependencies.resolveSubagent(reference.targetFile, parentRelative)
-        if (!isLatest(sequence)) return
-        token = payload.token
-        relativePath = payload.relativePath
-        modifiedAt = payload.modifiedAt
         parsed = parsePiSession(dependencies.parseSession, payload.content, payload.relativePath)
         contextProjections = payload.contextProjections ?? null
         rememberSession(
           dependencies.cache,
           token,
+          payload.fileVersion,
           payload.modifiedAt,
-          payload.content,
+          payload.content.length,
           parsed,
           contextProjections,
         )
-        if (reference.token !== token) {
-          rememberSession(
-            dependencies.cache,
-            reference.token,
-            payload.modifiedAt,
-            payload.content,
-            parsed,
-            contextProjections,
-          )
-        }
       }
 
       const metadata: SessionListItem = {
@@ -625,13 +713,14 @@ export function createSessionViewController<FileHandle = unknown>(
         title: reference.agentName ? `${reference.agentName} (Subagent)` : `Subagent (${relativePath})`,
         cwd: parent.metadata?.cwd ?? parent.parsed.header?.cwd ?? '',
         modifiedAt,
+        fileVersion,
         relativePath,
-        parentSession: parent.parsed.header?.id,
+        ...(parent.parsed.header?.id !== undefined ? { parentSession: parent.parsed.header.id } : {}),
       }
       const active: ActiveSessionView<FileHandle> = {
         token,
         metadata,
-        source: { kind: 'server', token, modifiedAt },
+        source: { kind: 'server', token, fileVersion },
         parsed,
         contextProjections,
       }
@@ -641,6 +730,7 @@ export function createSessionViewController<FileHandle = unknown>(
         active.contextProjections,
         remembered?.selectedLeafId ?? active.parsed.currentLeafId,
         remembered?.selectedEventId ?? null,
+        snapshot.enabledKinds,
         buildView,
       )
       const restoreIntent = remembered
@@ -649,7 +739,7 @@ export function createSessionViewController<FileHandle = unknown>(
       commit(active, selected.selectedLeafId, selected.selectedEventId, restoreIntent, [...snapshot.navigation, parentFrame])
     } catch (error) {
       if (!isLatest(sequence)) return
-      const failure = isControllerError(error) ? error : failed()
+      const failure = isControllerError(error) ? error : failed(error)
       update({ loading: false, actionError: failure })
     }
   }
@@ -683,22 +773,27 @@ export function createSessionViewController<FileHandle = unknown>(
         parsed = parsePiSession(dependencies.parseSession, content, frame.source.imported.name)
         contextProjections = null
       } else {
-        const cached = dependencies.cache.recall(sessionCacheKey(frame.source.token, frame.source.modifiedAt))
+        const cached = dependencies.cache.recall(sessionCacheKey(frame.source.token, frame.source.fileVersion))
         if (cached) {
           parsed = cached.parsed
           contextProjections = cached.contextProjections
         } else {
-          const payload = await dependencies.readServerSession(frame.source.token)
+          const frameToken = frame.source.token
+          const payload = await runSessionRequest(
+            sequence,
+            signal => dependencies.readServerSession(frameToken, signal),
+          )
           if (!isLatest(sequence)) return
           parsed = parsePiSession(dependencies.parseSession, payload.content, payload.relativePath)
           contextProjections = payload.contextProjections ?? null
-          metadata = metadata ? { ...metadata, modifiedAt: payload.modifiedAt, relativePath: payload.relativePath } : null
-          source = { kind: 'server', token: frame.source.token, modifiedAt: payload.modifiedAt }
+          metadata = metadata ? { ...metadata, modifiedAt: payload.modifiedAt, fileVersion: payload.fileVersion, relativePath: payload.relativePath } : null
+          source = { kind: 'server', token: frame.source.token, fileVersion: payload.fileVersion }
           rememberSession(
             dependencies.cache,
             frame.source.token,
+            payload.fileVersion,
             payload.modifiedAt,
-            payload.content,
+            payload.content.length,
             parsed,
             contextProjections,
           )
@@ -714,7 +809,14 @@ export function createSessionViewController<FileHandle = unknown>(
         parsed,
         contextProjections,
       }
-      const selected = reconcile(parsed, contextProjections, frame.selectedLeafId, frame.selectedEventId, buildView)
+      const selected = reconcile(
+        parsed,
+        contextProjections,
+        frame.selectedLeafId,
+        frame.selectedEventId,
+        snapshot.enabledKinds,
+        buildView,
+      )
       const anchorExists = frame.timelineAnchor && selected.view.events.some((event) => event.id === frame.timelineAnchor?.eventId)
       const restoreIntent = makeRestore(
         selected.selectedEventId,
@@ -725,7 +827,7 @@ export function createSessionViewController<FileHandle = unknown>(
       commit(active, selected.selectedLeafId, selected.selectedEventId, restoreIntent, navigation)
     } catch (error) {
       if (!isLatest(sequence)) return
-      update({ loading: false, loadError: isControllerError(error) ? error : failed() })
+      update({ loading: false, loadError: isControllerError(error) ? error : failed(error) })
     }
   }
 
@@ -769,9 +871,7 @@ export function createSessionViewController<FileHandle = unknown>(
         const active = snapshot.active
         if (!active || !active.parsed.branches.some((branch) => branch.leafId === intent.leafId)) return
         const selected = activeView(active.parsed, active.contextProjections, intent.leafId, buildView)
-        const currentEvent = selected.view.events.some((event) => event.id === snapshot.selectedEventId)
-          ? snapshot.selectedEventId
-          : selected.view.events[0]?.id ?? null
+        const currentEvent = selectedEventFor(selected.view, snapshot.selectedEventId, snapshot.enabledKinds)
         update({
           selectedLeafId: selected.leafId,
           view: selected.view,
@@ -821,11 +921,11 @@ export function createSessionViewController<FileHandle = unknown>(
 }
 
 function createFrame<FileHandle>(
+  active: ActiveSessionView<FileHandle>,
   snapshot: SessionViewSnapshot<FileHandle>,
   viewport: SessionViewViewport | null | undefined,
   sourceEventId?: string,
 ): SessionNavigationFrame<FileHandle> {
-  const active = snapshot.active!
   return {
     token: active.token,
     metadata: active.metadata,

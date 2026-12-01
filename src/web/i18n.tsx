@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react'
+import React, { createContext, useCallback, useContext, useLayoutEffect, useMemo, useState } from 'react'
 import { en, type Translations } from './locales/en'
 import { zhCN } from './locales/zh-CN'
 import type { TimelineEvent } from '../core/types'
@@ -11,6 +11,26 @@ const translations: Record<Locale, Translations> = {
   en,
   'zh-CN': zhCN,
 }
+
+const zhTitleTranslations = new Map<string, string>([
+  ['User', '用户'],
+  ['Pi Response', 'Pi 回复'],
+  ['System Prompt', '系统提示词'],
+  ['Pi Native Prompt', 'Pi 原生提示词'],
+  ['Tool Definitions', '工具定义'],
+  ['Pi Native Tool Definitions', 'Pi 原生工具定义'],
+  ['Model Switch', '模型切换'],
+  ['Thinking Level Switch', 'Thinking 等级切换'],
+  ['Context Compaction', '上下文压缩'],
+  ['Context Edit', '上下文编辑'],
+  ['Usage', '用量'],
+  ['Branch Summary', '分支摘要'],
+  ['Branch label', '分支标签'],
+  ['Session info', '会话信息'],
+  ['Session setup', '会话设置'],
+  ['Current branch', '当前分支'],
+  ['Base Template', '基础模板'],
+])
 
 interface I18nContextValue {
   locale: Locale
@@ -35,41 +55,11 @@ function detectInitialLocale(): Locale {
   return 'en'
 }
 
-function localizeEventTitle(title: string, locale: Locale): string {
+export function localizeEventTitle(title: string, locale: Locale): string {
   if (locale === 'en') return title
 
-  // Common direct mappings
-  const directMap: Record<string, string> = {
-    'User': '用户',
-    'Pi Response': 'Pi 回复',
-    'Thinking': 'Thinking',
-    'Tool Definitions': '工具定义',
-    'Pi system context snapshot': 'Pi 系统上下文快照',
-    'Pi system context update': 'Pi 系统上下文变更',
-    'Model Switch': '模型切换',
-    'Thinking Level Switch': 'Thinking 等级切换',
-    'Context Compaction': '上下文压缩',
-    'Context Edit': '上下文编辑',
-    'Usage': '用量',
-    'Branch Summary': '分支摘要',
-    'Branch label': '分支标签',
-    'Session info': '会话信息',
-    'Session setup': '会话设置',
-    'Current branch': '当前分支',
-    'Unknown Project': '未知项目',
-    'Unknown working directory': '未知工作目录',
-    'Base Template': '基础模板',
-    'Available Tools': '可用工具',
-    'Guidelines': '行为准则',
-    'System Documentation': '系统文档指引',
-    'Append Instructions': '追加指令',
-    'Project Context': '项目上下文',
-    'Skills': 'Skills',
-    'Working Directory': '工作目录',
-    'MCP Servers': 'MCP 服务',
-  }
-
-  if (directMap[title]) return directMap[title]
+  const direct = zhTitleTranslations.get(title)
+  if (direct) return direct
 
   // Pattern matches
   const callMatch = title.match(/^Call (.+)$/)
@@ -113,12 +103,7 @@ function localizeEventSummary(event: Pick<TimelineEvent, 'kind' | 'title' | 'sum
     const mounted = summary.match(/^Mounted (\d+) API tools$/)
     return mounted ? `挂载 ${mounted[1]} 个 API 工具` : summary === 'No active API tools' ? '没有启用的 API 工具' : summary
   }
-  if (event.kind === 'system-prompt' && event.title.startsWith('Pi system context')) {
-    return summary
-      .replace(/^(\d+) prompt sections(?= ·|$)/, '$1 个提示词分区')
-      .replace(/^(\d+) prompt section changes \((\d+) removed\)(?= ·|$)/, '$1 个提示词分区变更（移除 $2 个）')
-      .replace(/Tools: \+(\d+) \/ -(\d+)/, '工具：新增 $1 / 移除 $2')
-  }
+  if (event.kind === 'system-prompt' && summary === 'Empty system prompt') return '明确记录的空提示词'
   if (event.kind === 'assistant' && summary === 'No text content') return '没有文本内容'
   return summary
 }
@@ -135,7 +120,7 @@ export function I18nProvider({ children }: { children: React.ReactNode }) {
     }
   }, [])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     document.documentElement.lang = locale
   }, [locale])
 

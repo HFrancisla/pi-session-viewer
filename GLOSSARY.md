@@ -12,6 +12,8 @@
 
 **存储（Storage）**：Pi 管理 JSONL 会话文件；Viewer 无独立数据库或迁移，目录元数据和响应缓存均为内存缓存。
 
+**文件版本（File Version / `fileVersion`）**：服务端根据文件设备、inode、ctime、mtime 与大小生成的不透明版本标识，用于目录元数据、响应缓存和浏览器解析缓存的一致失效。`modifiedAt` 只承担展示与排序职责，不参与“文件是否变化”的正确性判断。
+
 **会话目录（Session Catalog）**：将可独立浏览的 Pi Session 按项目索引；普通 Fork/Clone 的 `parentSession` 不影响目录可见性。仅明确的子代理目录/运行路径从顶层目录排除，子会话仍可从父会话中的已记录引用打开。
 
 **消歧项目名（Disambiguated Project Name）**：多个项目目录具有相同 basename 时，用最少的路径片段生成可区分的名称，而不是统一显示完整绝对路径。
@@ -32,42 +34,50 @@
 
 ## 提示词与上下文（Prompts and Context）
 
-**持久化系统状态（Persisted System State）**：Pi 原生会话记录中的系统提示词分区与工具声明，沿指定分支重放系统消息及压缩检查点所得的状态。不包含仅在请求过程中发生且未持久化的覆盖。
+**持久化系统状态（Persisted System State）**：Pi 原生会话记录中的 System Message、命名分区与工具声明，沿指定分支重放系统消息及压缩检查点所得的状态。它只描述 Pi 已持久化的运行时事实，不等同于 Provider 最终请求。对应字段缺少可靠请求观测时，Viewer 可将它作为明确标识的 Native fallback 展示；一旦该字段存在可靠 Request State，就不同时展示原生状态。
 
-**请求态系统状态（Request-time System State）**：某次模型请求使用的系统消息与工具声明，可以受强制提示词和请求级钩子影响；不等同于持久化系统状态，也不等同于任一扩展钩子所观察到的中间状态。
+**请求观测状态（Observed Request State）**：Viewer 在自身 `before_provider_request` Hook 位置从 Provider Payload 中提取的 System/Developer 指令和工具声明。它描述 Viewer 实际看到的请求形态；排在 Viewer 之后的扩展仍可继续修改 Payload，因此未被 Viewer 看见的修改不属于观测事实。
 
-**补充观测（Supplemental Observation）**：扩展运行期间取得、而原生会话记录不能提供的历史事实。每个成功完成且可关联的已观测请求都会追加覆盖记录；`forcedPrompt` 与变化的 `toolSources` 按需携带。缺少覆盖记录表示该请求没有被 Viewer 确认观测，不得用当前配置或更早来源补写历史。
+**有效展示状态（Effective Display State / `EffectiveDisplayState`）**：针对某个 Assistant 请求逐字段解析出的 Viewer 当前展示状态。每个字段优先使用可靠的 `value`、`native` 或可独立解析的 `reference` 请求观测；缺少可靠观测、坏引用或 `unknown` 时，若该位置存在 Pi 持久化状态则使用 `native-fallback`；两者都不存在才为 Unknown。Native fallback 只是历史分析的替代展示，不升级为 Request State。一个字段的观测失败不会使另一个字段失效；明确空数组或空文本是已知 Request State，不会被原生非空状态覆盖。
 
-**提示词分区（Prompt Section）**：原生 System Message 的 `sections` 键值对；保留名称和原文，null 表示删除，不从文本推断结构。
+**补充观测（Supplemental Observation）**：`pi-session-viewer.observation` 自定义记录，当前结构使用 `schemaVersion: 2`、`anchorEntryId`、`assistantEntryId`、`system`、`tools`，以及可选 `piVersion` 和 `toolSources`。读取时只接受当前结构和非空白关联标识，不接纳未知顶层字段或历史工具/来源字段；单个请求字段损坏时降级为 Unknown，来源元数据损坏时仅丢弃来源。`piVersion` 只是 best-effort 宿主诊断元数据；无法探测版本时仍保存真实且可可靠关联的请求观测，不伪造版本。每个成功完成且可可靠关联的已观测请求都会追加记录；失败、中止或关联不可靠的请求不写入完成事实。
 
-**历史状态差异（Historical State Diff）**：比较同分支前一已知持久化系统状态，包括内容、命名分区及工具声明的新增、替换和删除；首份已知状态无历史比较基线。
+**观测字段（Observation Field）**：补充观测中 System Prompt 或工具声明的字段语义。`native` 表示请求值与对应原生状态可确认一致；`value` 保存实际观测值；`reference` 指向同分支更早、可独立解析且值相同的 `value` 或 `native` 事实；`unknown` 表示该字段无法可靠观测。引用不得指向未来、其他分支、其他会话或另一条引用。
 
-**Vanilla 默认基准（Vanilla Baseline）**：构建时由 Pi 自身提示词构建器与默认内置工具生成的版本化参考提示词，不含扩展、项目指令、Skills 或自定义配置；可独立与已记录提示词逐行比较，不作为历史状态来源。
+**请求锚点（Request Anchor）**：`before_provider_request` 时的分支叶节点。补充观测同时记录完成请求对应的 Assistant 条目 ID；两者共同用于验证请求与 Assistant 的关联，跨越其他 Assistant、System Message 或压缩边界的候选不作为可靠关联。
 
-**工具注册来源（Tool Registration Provenance）**：补充观测中的实际工具注册来源元数据。具体历史工具调用只显示该 Assistant 请求被 Viewer 覆盖观测时可确认的来源；工具定义行可关联其后首次可靠请求的观测。来源不跨未观测请求反向或正向冒充事实；重声明和压缩检查点清除来源，无可靠观测显示未知。
+**提示词分区（Prompt Section）**：原生 System Message 的 `sections` 键值对；保留名称和原文，`null` 表示删除。Composition 不按语义猜测分区，而是逐分区验证：某个原生 section 的原文只有在实际观测到的 System/Developer 指令中唯一、边界对齐且不与其他候选重叠时，才作为已验证分区展示；角色转换不影响验证。未匹配的实际请求文本仍按原始 System/Developer 指令片段保留。
 
-**强制提示词（Forced Prompt）**：请求时观察到的 Harness `forceSystemPrompt` 字符串，包含明确空字符串；缺少观测不代表无覆盖。观测通过请求锚点及完成回合的 Assistant 条目 ID 关联，不覆盖持久化系统状态。
+**历史提示词差异（Historical Prompt Diff）**：只比较当前字段与前一份连续、同证据类型的展示状态。Request observation 与 Native fallback 之间不做历史 Diff，来源切换或中间出现 Unknown 时重新建立 baseline。Prompt 的 Vanilla 仍是独立参考，不属于历史 baseline。原生 System Message 本身不生成时间线事件。
+
+**历史工具差异（Historical Tool Definitions Diff）**：按工具名比较连续同证据类型的前后两份 Tool Definitions，区分新增、删除和 Provider/Pi API 声明变化；注册来源变化不属于工具声明 Diff。没有可比较 baseline 时不显示 Diff 标签。
+
+**Vanilla 默认基准（Vanilla Baseline）**：构建时由 Pi 自身提示词构建器与默认内置工具生成的版本化参考提示词，不含扩展、项目指令、Skills 或自定义配置。它是独立比较基准，不用于补写未知历史状态。
+
+**工具注册来源（Tool Registration Provenance）**：请求观测中与实际观测工具名称对应的注册来源元数据。来源只在该请求能够确认时用于 Tool Definitions 与工具调用详情。Native fallback 可以展示 Pi 原生工具声明，但不继承观测来源，也不把 fallback schema 注入工具调用详情。
+
+**Provider 工具声明（Provider Tool Declaration）**：实际 Payload 中某个工具的协议级声明。Viewer 只保存每个工具自身的声明对象及用于展示的规范化名称、描述和参数，不保存完整 Provider Payload。
 
 **上下文编辑（Context Edit）**：Pi 的追加式 `context_edit` 条目，针对未来模型上下文指定 `targetId` 与 `replacement`。`replacement: null` 表示排除目标，非空替换表示替换内容；原 JSONL 条目本身不会被就地改写。
 
-**上下文投影（Context Projection）**：调用 Pi 自身的 `buildSessionProjection` 得到指定分支根据持久化记录构建的模型上下文，包括上下文编辑、压缩和排除效果；不保证包含未持久化的请求级修改。若无法调用 Pi API，就不展示猜测的投影结果。
+**上下文投影（Context Projection）**：调用 Pi 自身的 `buildSessionProjection` 得到指定分支根据持久化记录构建的模型上下文，包括上下文编辑、压缩和排除效果；不包含 Viewer 未持久化的请求级事实。若无法调用 Pi API，就不展示猜测的投影结果。
 
-**上下文排除（Context Exclusion）**：某个原始记录未产生模型可见消息。`omitted` 表示由明确的上下文编辑排除，`not-in-context` 表示其他原因（如压缩边界或工具配对）；界面标记原记录，不将其删除。
+**上下文排除（Context Exclusion）**：某个原始记录未产生持久化模型上下文消息。`omitted` 表示由明确的上下文编辑排除，`not-in-context` 表示其他原因，例如记录位于最新压缩保留范围之前，或旧压缩条目在当前投影中不再贡献摘要；界面只标记原记录，不将其删除。
 
-**上下文编辑关联（Context Edit Link）**：连接 `context_edit` 与对应目标及被同一编辑排除的条目，通过 `affectedEntryIds` 及 `targetEntryId` 实现双向定位。编辑归属仅来自当前分支的 Pi 原生投影，不使用其他分支上的编辑。
+**上下文编辑关联（Context Edit Link）**：连接 `context_edit` 与其唯一 `targetId` 对应条目，通过编辑侧的 `targetEntryId` 与目标条目上的 `Context Exclusion.editId` 实现双向定位。编辑归属仅来自当前分支的 Pi 原生投影，不使用其他分支上的编辑。
 
 **用量条目（Usage Entry）**：Pi 的 `usage` 条目，可记录不附着于 Assistant 消息的模型用量，如 `kind: "cache_warm"`；不参与 LLM 上下文。
 
 ## 子代理与错误（Subagents and Errors）
 
-**子代理目标解析（Subagent Target Resolution）**：子代理引用可以指向可运行的子会话或仅供阅读的转录镜像。优先尝试 `<parent-session-dir>/<runId>/run-0/session.jsonl`，再检查已记录的产物路径；仅真正的 Pi Session 才允许作为会话打开。
+**子代理目标解析（Subagent Target Resolution）**：子代理引用可以指向可运行的子会话或仅供阅读的转录镜像。优先尝试 `<parent-session-dir>/<runId>/run-0/session.jsonl`，再检查已记录的产物路径；仅真正的 Pi Session 才允许作为会话打开。每次进入子会话都重新解析目标并以服务端返回的 `fileVersion` 校验浏览器解析缓存，避免正在追加的子会话被旧缓存快照遮蔽。
 
 **操作错误（Action Error）**：一次动作失败（例如子代理产物不存在）时显示在时间轴上方的可关闭提示；不替换或清空当前已打开的会话。
 
 ## 当前验证约束（Verification Gates）
 
 - `src/core/native-state.test.ts` 验证历史状态、分支、工具和压缩语义。
-- `tests/pi-entry-contract.test.ts` 根据 Pi 当前 `docs/session-format.md` 检查支持的会话条目类型。
+- `tests/pi-entry-contract.test.ts` 根据当前 Pi 包内的 `docs/session-format.md` 检查支持的会话条目类型。
 - `tests/pi-tool-provenance-contract.test.ts` 以 Pi 自身的合成来源 API 校验工具来源分类。
 - `tests/pi-context-projection-contract.test.ts` 比较 Pi 的原生上下文投影与 Viewer 展示；本机没有真实会话时，对应真实会话用例明确跳过。
 - `tests/pi-live-roundtrip.test.ts` 运行真实 Pi CLI，使用本地模拟 Provider 检查原生重放与补充观测及多轮执行。

@@ -6,13 +6,18 @@ import { getCurrentSystemMessage } from '@earendil-works/pi-ai/utils/transcript'
 import { parseSessionJsonl, getPath } from '../src/core/session-parser'
 import { replayBranchState } from '../src/core/native-state'
 import { computeContextProjections, loadPiContextApi } from '../src/server/context-projection'
-import { discoverSessionCatalog, configuredSessionRoot, walkSessionFiles } from '../src/server/session-discovery'
+import { discoverSessionCatalog } from '../src/server/session-discovery'
+import { resolveStandaloneSessionRoot } from '../src/server/standalone-config'
 
 async function main(): Promise<void> {
-  const catalog = await discoverSessionCatalog(configuredSessionRoot())
+  const catalog = await discoverSessionCatalog(await resolveStandaloneSessionRoot())
   const limit = Number(process.env.PI_SESSION_SCAN_LIMIT ?? '2000')
-  const files = (await walkSessionFiles(catalog.root)).slice(0, limit)
-  const listed = new Set(catalog.sessions.map(session => path.resolve(catalog.root, session.relativePath)))
+  if (!Number.isSafeInteger(limit) || limit <= 0) {
+    throw new Error('PI_SESSION_SCAN_LIMIT must be a positive integer')
+  }
+  const files = catalog.sessions
+    .map(session => path.resolve(catalog.root, session.relativePath))
+    .slice(0, limit)
   const api = await loadPiContextApi()
   let sessions = 0, checked = 0, known = 0, unknown = 0, edits = 0, omitted = 0
   const failures: string[] = []
@@ -22,20 +27,18 @@ async function main(): Promise<void> {
       const content = await readFile(file, 'utf8')
       const parsed = parseSessionJsonl(content, relative)
       if (!parsed.header) {
-        if (listed.has(file)) failures.push(relative + ': 缺少会话头')
+        failures.push(relative + ': 缺少会话头')
         continue
       }
-      if (listed.has(file)) {
-        sessions++
-        if (parsed.entries.some(entry => entry.type === 'context_edit')) edits++
-        for (const warning of parsed.warnings) {
-          if (warning.code === 'invalid-json') console.warn(relative + ': ' + warning.message)
-          else failures.push(relative + ': ' + warning.message)
-        }
-        const projections = await computeContextProjections(content, relative)
-        const projection = parsed.currentLeafId && projections?.[parsed.currentLeafId]
-        if (projection) omitted += Object.values(projection.excluded).filter(item => item.state === 'omitted').length
+      sessions++
+      if (parsed.entries.some(entry => entry.type === 'context_edit')) edits++
+      for (const warning of parsed.warnings) {
+        if (warning.code === 'invalid-json') console.warn(relative + ': ' + warning.message)
+        else failures.push(relative + ': ' + warning.message)
       }
+      const projections = await computeContextProjections(content, relative)
+      const projection = parsed.currentLeafId && projections?.[parsed.currentLeafId]
+      if (projection) omitted += Object.values(projection.excluded).filter(item => item.state === 'omitted').length
       const anchors = new Set([...parsed.branches.map(branch => branch.leafId),
         ...parsed.entries.filter(entry => entry.type === 'compaction' ||
           entry.type === 'message' && (entry.raw.message as {role?:string})?.role === 'system').map(entry => entry.id)])

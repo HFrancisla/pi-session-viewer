@@ -5,7 +5,7 @@
 ## 文档位置
 
 - `GLOSSARY.md`：会话、轮次、时间轴、提示词、上下文投影、子代理等中英文术语和当前验证约束。
-- `docs/adr/`：仅在产生实际架构决策后存放相应 ADR。当前决策见 `docs/adr/0001-native-jsonl-first.md`。
+- `docs/adr/`：仅在产生实际架构决策后存放相应 ADR。当前决策见 `docs/adr/0001-request-observation-first.md`。
 - `README.zh-CN.md` 和 `README.md`：面向用户的当前安装、操作、安全边界和开发命令。
 
 ## 维护约束
